@@ -1,4 +1,5 @@
-// Copyright (C) 2026 Bryan A. Jones.
+// The CodeChat Editor, a word processor for software developers.<br>Copyright
+// (C) 2024-2026 Bryan A. Jones.
 //
 // This file is part of the CodeChat Editor. The CodeChat Editor is free
 // software: you can redistribute it and/or modify it under the terms of the GNU
@@ -186,9 +187,18 @@ class WebSocketComm {
                                     this.version
                                 ) {
                                     if (currentUpdate.is_re_translation) {
+                                        // An edit from this Client, still in
+                                        // flight to the Server, supersedes
+                                        // this re-translation; the Server
+                                        // re-translates that edit when it
+                                        // arrives. Reply anyway: the Server
+                                        // reports an unanswered message as a
+                                        // timeout error, which the IDE then
+                                        // shows.
                                         consoleLog(
                                             `Ignoring out-of-sync re-translation update.`,
                                         );
+                                        this.sendResult(id);
                                     } else {
                                         reportError(
                                             `Out of sync: Client version ${this.version} !== incoming version ${contents.source.Diff.version}.`,
@@ -293,6 +303,17 @@ class WebSocketComm {
                     break;
                 }
 
+                case "UpdateToc": {
+                    const html = value as string;
+                    // Execute this after all other messages have been
+                    // processed.
+                    this.promise = this.promise.finally(() => {
+                        setSidebarToc(html);
+                        this.sendResult(id);
+                    });
+                    break;
+                }
+
                 case "Result": {
                     // If the result has the magic ID, then call a debug
                     // routine.
@@ -317,6 +338,21 @@ class WebSocketComm {
                             `Error in message ${id}: ${JSON.stringify(resultContents.Err)}.`,
                             resultContents.Err,
                         );
+                        // The Server sends this error when the IDE's text first
+                        // fails to translate (see `ide_update` in
+                        // [translation.rs](../../server/src/translation.rs)).
+                        // Queue this behind any update still being applied:
+                        // that update holds older text, so applying it would
+                        // otherwise end the read-only state.
+                        const err = resultContents.Err;
+                        if (
+                            typeof err === "object" &&
+                            "CannotTranslateSource" in err
+                        ) {
+                            this.promise = this.promise.finally(() =>
+                                getClient()?.setReadOnly(true),
+                            );
+                        }
                     }
                     break;
                 }
@@ -439,8 +475,19 @@ class WebSocketComm {
 // otherwise, this is `undefined`.
 const getClient = () => rootIframe?.contentWindow?.CodeChatEditor;
 
-// Assign content to either the Client (if it's loaded) or the webpage (if not)
-// in the `rootIframe`.
+// Return the iframe with the given id in the page in the `rootIframe`, or
+// `undefined` if the page has none. The page belongs to the `rootIframe`'s
+// window, whose `HTMLIFrameElement` differs from this window's, so `instanceof`
+// can't identify the iframe.
+const getPageIframe = (id: string) => {
+    const element = rootIframe!.contentDocument?.getElementById(id);
+    return element?.tagName === "IFRAME"
+        ? (element as HTMLIFrameElement)
+        : undefined;
+};
+
+// Show the current file's new contents in the `rootIframe`: in the Client, if
+// it's loaded; otherwise, by reloading the document which shows the file.
 const setContent = async (
     contents: CodeChatForWeb,
     isReTranslation: boolean,
@@ -449,18 +496,18 @@ const setContent = async (
 ) => {
     const client = getClient();
     if (client === undefined) {
-        // See if this is the [simple viewer](#Client-simple-viewer). Otherwise,
-        // it's just the bare document to replace.
-        const contentsElement =
-            rootIframe!.contentDocument?.getElementById("CodeChat-contents");
-        const cw =
-            (contentsElement instanceof HTMLIFrameElement
-                ? contentsElement.contentWindow
-                : undefined) ?? rootIframe!.contentWindow!;
-        cw.document.open();
-        assert("Plain" in contents.source);
-        cw.document.write(contents.source.Plain.doc);
-        cw.document.close();
+        // The browser itself renders this file. The page shows it either in the
+        // contents iframe of the [simple viewer](#Client-simple-viewer) or,
+        // outside a project, as the page itself. Reload that document, rather
+        // than writing `contents` to it: the Server serves the IDE's latest
+        // contents, which the browser renders according to the file's type.
+        // Writing them instead would parse them as HTML, collapsing a text
+        // file's line breaks, and would throw for an XML document such as an
+        // SVG image, since only an HTML document supports `document.open`.
+        (
+            getPageIframe("CodeChat-contents")?.contentWindow ??
+            rootIframe!.contentWindow!
+        ).location.reload();
     } else {
         await rootIframe!.contentWindow!.CodeChatEditor.openLp(
             contents,
@@ -468,6 +515,40 @@ const setContent = async (
             cursorPosition,
             scrollLine,
         );
+    }
+};
+
+// Replace the contents of the TOC in the sidebar of the page in the
+// `rootIframe` -- the Client or the simple viewer. Replacing them in place,
+// rather than reloading the sidebar, preserves its scroll position, along with
+// the `navigate` listener which the page attached to the sidebar's window to
+// intercept clicks on the TOC's links.
+const setSidebarToc = (html: string) => {
+    const sidebarIframe = getPageIframe("CodeChat-sidebar");
+    // A page outside a project has no sidebar.
+    if (sidebarIframe === undefined) {
+        return;
+    }
+    const replaceToc = () => {
+        // Until the sidebar loads, its document is the initial `about:blank`
+        // or a partially-parsed TOC.
+        const tocDocument = sidebarIframe.contentDocument;
+        if (tocDocument === null || tocDocument.readyState === "loading") {
+            return false;
+        }
+        const toc = tocDocument.querySelector(".CodeChat-TOC");
+        if (toc === null) {
+            return false;
+        }
+        toc.innerHTML = html;
+        return true;
+    };
+    // The Server sends this only after serving the sidebar its TOC, so a
+    // sidebar which is still loading shows an older rendering; replace that
+    // once it loads. Waiting here instead would stall every message behind
+    // this one if the sidebar never finishes loading.
+    if (!replaceToc()) {
+        sidebarIframe.addEventListener("load", replaceToc, { once: true });
     }
 };
 

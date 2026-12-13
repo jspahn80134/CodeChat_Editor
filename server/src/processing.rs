@@ -1,4 +1,5 @@
-// Copyright (C) 2026 Bryan A. Jones.
+// The CodeChat Editor, a word processor for software developers.<br>Copyright
+// (C) 2024-2026 Bryan A. Jones.
 //
 // This file is part of the CodeChat Editor. The CodeChat Editor is free
 // software: you can redistribute it and/or modify it under the terms of the GNU
@@ -54,11 +55,11 @@ use dprint_plugin_markdown::{
     format_text,
 };
 use htmd::{
-    HtmlToMarkdown,
+    Conversion, HtmlToMarkdown,
     options::{BrStyle, LinkStyle, TranslationMode},
 };
 use html5ever::{
-    Attribute, LocalName, Namespace, ParseOpts, QualName, parse_document, serialize,
+    Attribute, LocalName, Namespace, ParseOpts, QualName, ns, parse_fragment, serialize,
     serialize::{SerializeOpts, TraversalScope},
     tendril::TendrilSink,
     tree_builder::TreeBuilderOpts,
@@ -79,10 +80,10 @@ use crate::{
         CodeDocBlock, DocBlock, LEXERS, LanguageLexerCompiled, source_lexer,
         supported_languages::MARKDOWN_MODE,
     },
-    processing::cache::{FileFacts, FragmentFact, IdResolution, TargetFact},
+    processing::cache::{FileFacts, FileStamp, FragmentFact, IdResolution, TargetFact},
     webserver::canonicalize,
 };
-use cache::{Cache, CacheMap};
+use cache::{Cache, CacheMap, get_or_insert_cache};
 
 // Data structures
 // ---------------
@@ -267,10 +268,10 @@ static DOC_BLOCK_SEPARATOR_BROKEN_FENCE: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 /// After converting Markdown to HTML, this can be used to split doc blocks
-/// apart. Since this is post hydration, the element names are normalized to
-/// lower case.
+/// apart. It ignores case since html5ever normalizes the element names to lower
+/// case, while the HTML it parses keeps the case of the separator string.
 static DOC_BLOCK_SEPARATOR_SPLIT_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"<codechateditor-separator>\d+</codechateditor-separator>").unwrap()
+    Regex::new(r"(?i)<codechateditor-separator>\d+</codechateditor-separator>").unwrap()
 });
 /// Match a valid
 /// [CSS identifier](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Values/ident),
@@ -295,7 +296,11 @@ const DOC_BLOCK_SEPARATOR_STRING: &str = concat!(
     // the length of the opening code fence, which is hard to find. Since
     // CommonMark doesn't care if there are multiple HTML start conditions,
     // abuse this by not closing the fence until the very end of this string.
+    // The first fence line is doubled because a declaration (item 4) ends at
+    // the first `>`, which is the end of that line; the second line then begins
+    // the raw HTML block which hides everything else.
     r#"
+<CodeChatEditor-fence>
 <CodeChatEditor-fence>
 </pre></script></style></textarea>-->?>]]>
 "#,
@@ -317,6 +322,7 @@ const DOC_BLOCK_SEPARATOR_STRING: &str = concat!(
 // Correctly terminated fenced code blocks produce this, which can be removed
 // from the HTML produced by Markdown conversion.
 const DOC_BLOCK_SEPARATOR_REMOVE_FENCE: &str = r"<CodeChatEditor-fence>
+<CodeChatEditor-fence>
 </pre></script></style></textarea>-->?>]]>
 <CodeChatEditor-fence>
 ```````````````````````
@@ -329,8 +335,11 @@ const DOC_BLOCK_SEPARATOR_REMOVE_FENCE: &str = r"<CodeChatEditor-fence>
 // which it replaces here.
 const DOC_BLOCK_SEPARATOR_MENDED_FENCE: &str =
     "</code></pre>\n<CodeChatEditor-separator>$1</CodeChatEditor-separator>\n";
+// The element `parse_doc_block` appends to a doc block, to discover what an
+// unclosed tag does to the text after it.
+const DOC_BLOCK_SENTINEL: &str = "codechateditor-sentinel";
 // The value of an `id` attribute which requests that the cache assign an id;
-// see `Auto-assignment of ids` in `cache.rs`.
+// see `Auto-assignment of ids` in the cache spec.
 const AUTO_ID: &str = "*";
 // The column at which to word wrap doc blocks.
 const WORD_WRAP_COLUMN: usize = 80;
@@ -415,6 +424,33 @@ pub fn find_path_to_toc(file_path: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Return the cache of the project containing a file, creating it -- and the
+/// threads which keep it current -- if this project has none.
+pub fn project_cache(
+    // The map of project caches.
+    cache_map: &CacheMap,
+    // A file in the project.
+    file_path: &Path,
+    // The path to the project's TOC, relative to the directory containing
+    // `file_path`, as returned by `find_path_to_toc`.
+    path_to_toc: &Path,
+) -> Arc<Mutex<Cache>> {
+    // The project root is the directory containing `toc.md`. Canonicalize it so
+    // that every file in a project keys the same cache, and different projects
+    // key different caches.
+    let toc_path = file_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(path_to_toc);
+    let root = toc_path
+        .parent()
+        .map_or_else(PathBuf::new, Path::to_path_buf);
+    let root = canonicalize(&root).unwrap_or(root);
+    get_or_insert_cache(&mut cache_map.lock().unwrap(), &root, || {
+        Cache::new_project(root.clone())
+    })
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum CodechatForWebToSourceError {
     #[error("invalid lexer {0}")]
@@ -459,16 +495,39 @@ pub fn codechat_for_web_to_source(
             return Err(CodechatForWebToSourceError::DocBlocksNotAllowed);
         }
         // Translate the HTML document to Markdown.
-        let converter = HtmlToMarkdownWrapped::new();
+        let html_to_markdown = new_html_to_markdown();
+        let converter = HtmlToMarkdownWrapped::new(&html_to_markdown);
         let tree = html_to_dom(&code_mirror.doc, None)?;
-        dehydrating_walk_node(&tree);
+        dehydrating_walk_node(&tree)?;
         return converter
             .convert(&tree)
             .map_err(CodechatForWebToSourceError::HtmlToMarkdownFailed);
     }
     let code_doc_block_vec_html = code_mirror_to_code_doc_blocks(code_mirror);
-    let code_doc_block_vec = doc_block_html_to_markdown(code_doc_block_vec_html, None)
+    let mut code_doc_block_vec = doc_block_html_to_markdown(code_doc_block_vec_html, None)
         .map_err(CodechatForWebToSourceError::HtmlToMarkdownFailed)?;
+    // Word wrapping normally supplies the newline ending a doc block, but not
+    // if its output has no printed width (empty Markdown or only zero-width
+    // characters) or if a `dprint-ignore-file` comment makes it skip the text.
+    // Without this newline, the next line of the file joins the comment. Supply
+    // it here rather than during Markdown conversion, since only the CodeMirror
+    // document shows whether this newline exists: the document holds it at the
+    // doc block's `from`, unless the doc block is a comment with no text ending
+    // a file with no final newline. In this case, `from` lies at the end of the
+    // document.
+    let doc_utf16_len = len_utf16(&code_mirror.doc);
+    let doc_blocks =
+        code_doc_block_vec
+            .iter_mut()
+            .filter_map(|code_doc_block| match code_doc_block {
+                CodeDocBlock::DocBlock(doc_block) => Some(doc_block),
+                CodeDocBlock::CodeBlock(_) => None,
+            });
+    for (doc_block, code_mirror_doc_block) in doc_blocks.zip(&code_mirror.doc_blocks) {
+        if !doc_block.contents.ends_with('\n') && code_mirror_doc_block.from < doc_utf16_len {
+            doc_block.contents.push('\n');
+        }
+    }
     code_doc_block_vec_to_source(&code_doc_block_vec, lexer)
         .map_err(CodechatForWebToSourceError::CannotTranslateCodeChat)
 }
@@ -554,9 +613,27 @@ fn code_mirror_to_code_doc_blocks(code_mirror: &CodeMirror) -> Vec<CodeDocBlock>
     code_doc_block_arr
 }
 
-/// This converts HTML to Markdown then word wraps the result.
-struct HtmlToMarkdownWrapped {
-    html_to_markdown: HtmlToMarkdown,
+/// Build the HTML to Markdown converter which an \[`HtmlToMarkdownWrapped`\]
+/// borrows. A `Conversion` holds a reference to its converter, so the converter
+/// must outlive the wrapper rather than live inside it.
+fn new_html_to_markdown() -> HtmlToMarkdown {
+    // Most of the options don't need to be specified here, since the line
+    // wrapper will override them.
+    HtmlToMarkdown::builder()
+        .options(htmd::options::Options {
+            link_style: LinkStyle::Inlined,
+            translation_mode: TranslationMode::Faithful,
+            // Note that this is ignored in Faithful mode.
+            br_style: BrStyle::Backslash,
+            ..Default::default()
+        })
+        .build()
+}
+
+/// This converts a document, supplied as one or more DOM trees, from HTML to
+/// Markdown then word wraps the result.
+struct HtmlToMarkdownWrapped<'a> {
+    html_to_markdown_conversion: Conversion<'a>,
     word_wrap_config: Configuration,
 }
 
@@ -570,20 +647,13 @@ pub enum HtmlToMarkdownWrappedError {
     LineWidthOverflow(#[from] std::num::TryFromIntError),
 }
 
-impl HtmlToMarkdownWrapped {
-    fn new() -> Self {
+impl<'a> HtmlToMarkdownWrapped<'a> {
+    fn new(
+        // The converter, typically from `new_html_to_markdown`.
+        html_to_markdown: &'a HtmlToMarkdown,
+    ) -> Self {
         HtmlToMarkdownWrapped {
-            // Most of the options don't need to be specified here, since the
-            // line wrapper will override them.
-            html_to_markdown: HtmlToMarkdown::builder()
-                .options(htmd::options::Options {
-                    link_style: LinkStyle::Inlined,
-                    translation_mode: TranslationMode::Faithful,
-                    // Note that this is ignored in Faithful mode.
-                    br_style: BrStyle::Backslash,
-                    ..Default::default()
-                })
-                .build(),
+            html_to_markdown_conversion: html_to_markdown.start_conversion(),
             // TODO: numbered list formatting should be improved in the dprint
             // library.
             word_wrap_config: ConfigurationBuilder::new()
@@ -605,7 +675,7 @@ impl HtmlToMarkdownWrapped {
     /// Convert one item in a stream of HTML to markdown. The HTML must be start
     /// at the root, not continue a previous incomplete section of the DOM.
     fn next(&self, tree: &Rc<Node>) -> Result<String, HtmlToMarkdownWrappedError> {
-        let converted = self.html_to_markdown.tree_to_markdown(tree);
+        let converted = self.html_to_markdown_conversion.tree_to_markdown(tree);
         Ok(
             format_text(&converted, &self.word_wrap_config, |_, _, _| Ok(None))?
                 // A return value of `None` means the text was unchanged or
@@ -616,16 +686,28 @@ impl HtmlToMarkdownWrapped {
         )
     }
 
-    fn last(&self) -> Result<String, HtmlToMarkdownWrappedError> {
-        let converted = self.html_to_markdown.finalize_conversion();
+    /// End the document, returning the Markdown placed at its end (such as link
+    /// reference definitions). This consumes the wrapper, since finishing a
+    /// `Conversion` consumes it.
+    fn last(
+        self,
+        // The word-wrapped Markdown which ends the document.
+    ) -> Result<String, HtmlToMarkdownWrappedError> {
+        let converted = self.html_to_markdown_conversion.finish();
         Ok(
             format_text(&converted, &self.word_wrap_config, |_, _, _| Ok(None))?
                 .unwrap_or(converted),
         )
     }
 
-    /// Convert HTML to markdown.
-    fn convert(&self, tree: &Rc<Node>) -> Result<String, HtmlToMarkdownWrappedError> {
+    /// Convert a document consisting of a single DOM tree from HTML to
+    /// markdown.
+    fn convert(
+        self,
+        // The DOM tree holding the entire document.
+        tree: &Rc<Node>,
+        // The document as word-wrapped Markdown.
+    ) -> Result<String, HtmlToMarkdownWrappedError> {
         let mut converted = self.next(tree)?;
         converted.push_str(&self.last()?);
         Ok(converted)
@@ -643,7 +725,8 @@ pub fn doc_block_html_to_markdown(
     // containing only one doc block.
     dom_location: Option<&(Vec<usize>, usize)>,
 ) -> Result<Vec<CodeDocBlock>, HtmlToMarkdownWrappedError> {
-    let mut converter = HtmlToMarkdownWrapped::new();
+    let html_to_markdown = new_html_to_markdown();
+    let mut converter = HtmlToMarkdownWrapped::new(&html_to_markdown);
     let mut last_doc_block_index = None;
     // Only perform marker insertions to a length 1 vec.
     assert!(dom_location.is_none() || code_doc_block_vec.len() == 1);
@@ -651,7 +734,7 @@ pub fn doc_block_html_to_markdown(
         if let CodeDocBlock::DocBlock(doc_block) = code_doc_block {
             last_doc_block_index = Some(index);
             let tree = html_to_dom(&doc_block.contents, dom_location)?;
-            dehydrating_walk_node(&tree);
+            dehydrating_walk_node(&tree)?;
 
             // Calculate the total delimiter width: the delimiter width plus the
             // extra space after it. Special case: an empty delimiter means
@@ -767,6 +850,17 @@ fn code_doc_block_vec_to_source(
                             );
                         }
                     };
+
+                    // An empty comment has no lines to place the delimiters
+                    // around, so write it directly.
+                    if doc_block.contents.is_empty() || doc_block.contents == "\n" {
+                        append_doc_block(
+                            &doc_block.indent,
+                            &doc_block.delimiter,
+                            &format!("{block_comment_closing_delimiter}{}", doc_block.contents),
+                        );
+                        continue;
+                    }
 
                     // Then, split the contents into a series of lines. Build a
                     // properly-indented block comment around these lines.
@@ -913,14 +1007,9 @@ pub fn source_to_codechat_for_web(
     let cache = if let Some(project_cache) = cache {
         project_cache
     } else {
-        // A non-project file uses a throwaway cache whose "project" is the
-        // file's directory: only references within this file resolve.
-        Arc::new(Mutex::new(Cache::new(
-            file_path
-                .parent()
-                .unwrap_or_else(|| Path::new(""))
-                .to_path_buf(),
-        )))
+        // A non-project file uses a throwaway cache whose "project" is the file
+        // itself: only references within this file resolve.
+        Arc::new(Mutex::new(Cache::new(file_path.to_path_buf())))
     };
     let code_doc_block_arr;
     let codechat_for_web = CodeChatForWeb {
@@ -996,9 +1085,16 @@ pub fn source_to_codechat_for_web(
                 .replace_all(&html, DOC_BLOCK_SEPARATOR_MENDED_FENCE);
             // 2. Remove good fences.
             let html = html.replace(DOC_BLOCK_SEPARATOR_REMOVE_FENCE, "");
-            // 3. Hydrate the cleaned HTML: commit this file's facts to the
-            //    cache, then patch cross-references and fragment backlinks.
-            let (dom, walk_context) = hydrate_dom(&html, file_path, &cache, false)
+            // 3. Parse the cleaned HTML, then hydrate it: commit this file's
+            //    facts to the cache, then patch cross-references and fragment
+            //    backlinks.
+            let doc_block_count = code_doc_block_arr
+                .iter()
+                .filter(|code_doc_block| matches!(code_doc_block, CodeDocBlock::DocBlock(_)))
+                .count();
+            let dom = doc_blocks_to_dom(&html, doc_block_count)
+                .map_err(|e| SourceToCodeChatForWebError::ParseFailed(e.to_string()))?;
+            let (dom, walk_context) = hydrate_dom(dom, file_path, &cache, false)
                 .map_err(|e| SourceToCodeChatForWebError::ParseFailed(e.to_string()))?;
             // 4. Serialize and split on the separator, giving each doc block's
             //    hydrated HTML -- the form in which fragment contents are
@@ -1010,14 +1106,13 @@ pub fn source_to_codechat_for_web(
             chunk_iter.next();
             // Pair the index of each doc block in `code_doc_block_arr` with its
             // hydrated HTML.
-            let mut doc_block_html: HashMap<usize, &str> = HashMap::new();
-            for (index, code_doc_block) in code_doc_block_arr.iter().enumerate() {
-                if matches!(code_doc_block, CodeDocBlock::DocBlock(_))
-                    && let Some(chunk) = chunk_iter.next()
-                {
-                    doc_block_html.insert(index, chunk);
-                }
-            }
+            let doc_block_html: HashMap<usize, &str> = code_doc_block_arr
+                .iter()
+                .enumerate()
+                .filter(|(_, code_doc_block)| matches!(code_doc_block, CodeDocBlock::DocBlock(_)))
+                .map(|(index, _)| index)
+                .zip(chunk_iter)
+                .collect();
             // 5. Store each fragment's content in the cache, which marks the
             //    files containing gather elements listing changed fragments as
             //    outdated.
@@ -1059,6 +1154,9 @@ pub fn source_to_codechat_for_web(
                             delimiter: doc_block.delimiter.clone(),
                             // Used the markdown-translated replacement for this
                             // doc block, rather than the original string.
+                            // `doc_blocks_to_dom` checks that no separators are
+                            // missing and parses each to a top-level node,
+                            // which hydration keeps, so this can't fail.
                             contents: minify(doc_block_contents_iter.next().unwrap())?,
                         });
                         // Append newlines to the document; the doc block will
@@ -1152,6 +1250,8 @@ static AMMONIA_OPTIONS: LazyLock<Builder> = LazyLock::new(|| {
     .add_allowed_classes("pre", &["cc-fragment-indent", "cc-fragment-code"])
     // The gather-items list is generated content, marked non-editable.
     .add_tag_attributes("div", &["contenteditable"])
+    // Math spans are marked non-editable.
+    .add_tag_attributes("span", &["contenteditable"])
     // `code` tags can have `class=language-*`. Since Ammonia doesn't support a
     // regex like this, just allow anything.
     .add_tag_attributes("code", &["class"])
@@ -1162,7 +1262,7 @@ static AMMONIA_OPTIONS: LazyLock<Builder> = LazyLock::new(|| {
         "iframe",
         &["width", "height", "src", "allowfullscreen", "frameborder"],
     )
-    .add_tag_attributes("xref", &["contenteditable", "ref"])
+    .add_tag_attributes("xref", &["contenteditable", "data-content", "ref"])
     .add_tag_attributes("fragment", &["contenteditable", "id", "following"])
     // Keep HTML comments, which Ammonia strips by default.
     .strip_comments(false)
@@ -1170,44 +1270,60 @@ static AMMONIA_OPTIONS: LazyLock<Builder> = LazyLock::new(|| {
     // manually and it should not be stripped without some extra work (perhaps
     // adding custom attributes?).
     .link_rel(None);
+    allow_phrasing_attributes(&mut b);
     b
 });
 
-// Clean HTML for storage as a `Target`'s inner HTML, per the spec in
-// `cache.rs`: only the
+// Clean HTML which becomes the content of a hydrated link -- a `Target`'s inner
+// HTML, or a cross-reference's optional content -- per
+// <xref ref="cc-2dkkF9YJnL"></xref>: only the
 // [permitted content for an `<a>` element](https://developer.mozilla.org/en-US/docs/Web/HTML/Reference/Elements/a#technical_summary)
-// is allowed (phrasing content, excluding interactive content), since this HTML
-// becomes the text of a hydrated cross-reference link. Disallowed tags are
-// stripped but their text is kept; `id` attributes are stripped because they
-// aren't in the allowlist, preventing duplicate ids when the HTML is rendered
-// in a referencing file.
-static CLEAN_TARGET_HTML: LazyLock<Builder> = LazyLock::new(|| {
+// is allowed. This is a conservative subset of phrasing content which excludes
+// interactive content, along with media and other elements not useful in link
+// text. It also includes `<rp>` and `<rt>`, which aren't phrasing content but
+// are needed by `<ruby>`; Ammonia can't limit them to that parent, so a stray
+// one remains. Most disallowed tags are stripped but their content is kept,
+// which unwraps a nested `<xref>` to its own optional content. A `<fragment>`,
+// `<script>`, or `<style>` is removed along with its content; so is `<svg>` or
+// `<math>`, which Ammonia drops entirely since it's not in the HTML namespace.
+// `id` and `data-gather` attributes are stripped because they aren't in the
+// allowlist, so this HTML never defines a target or gather element, nor
+// duplicates an id when rendered in another file. `contenteditable` isn't in
+// the allowlist either: math hydration adds it after this cleaning, while a
+// hand-written one could make part of a non-editable `<xref>` editable, and
+// dehydration discards edits made there.
+// <fragment id="cc-3oEQyySkFc"></fragment>
+static CLEAN_LINK_CONTENT_HTML: LazyLock<Builder> = LazyLock::new(|| {
     let mut b = Builder::default();
     b.tags(HashSet::from([
-        "abbr", "b", "bdi", "bdo", "br", "cite", "code", "data", "dfn", "em", "i", "img", "kbd",
-        "mark", "q", "rp", "rt", "ruby", "s", "samp", "small", "span", "strong", "sub", "sup",
-        "time", "u", "var", "wbr",
+        "abbr", "b", "bdi", "bdo", "br", "cite", "code", "data", "del", "dfn", "em", "i", "img",
+        "ins", "kbd", "mark", "q", "rp", "rt", "ruby", "s", "samp", "small", "span", "strong",
+        "sub", "sup", "time", "u", "var", "wbr",
     ]))
-    // Keep hydrated math legible in link text.
-    .add_allowed_classes(
-        "span",
-        &["math", "math-inline", "math-display", "mceNonEditable"],
-    )
+    .add_clean_content_tags(&["fragment"])
+    // Keep the math which `hydrate_link_content` hydrates after cleaning.
+    .add_allowed_classes("span", &["math", "math-inline", "math-display"])
     .link_rel(None);
+    allow_phrasing_attributes(&mut b);
     b
 });
 
-// Clean HTML for storage as a `Fragment`'s content, per the spec in `cache.rs`:
-// like `AMMONIA_OPTIONS`, but `id` and `data-gather` attributes are stripped
-// (they aren't in any allowlist) to prevent duplicate ids when the content is
-// rendered in a gather list, and `<fragment>` elements are removed *along with
-// their contents* -- backlink hydration is excluded from fragment content (see
-// layer 4 in the `cache.rs` design), which is what keeps a gather element and
-// the fragments it lists from outdating each other forever.
+// Clean HTML for storage as a `Fragment`'s content, per
+// <xref ref="cc-2dkkF9YJnL"></xref>: like `AMMONIA_OPTIONS`, but `id` and
+// `data-gather` attributes are stripped (they aren't in any allowlist) to
+// prevent duplicate ids when the content is rendered in a gather list, and
+// `<fragment>` elements are removed *along with their contents* -- backlink
+// hydration is excluded from fragment content (see layer 4 under
+// <xref ref="cc-P-g5o100jN"></xref>), which is what keeps a gather element and
+// the fragments it lists from outdating each other forever. Each `<xref>` keeps
+// its `data-content`, from which a gather element re-hydrates its link; see
+// `hydrate_xrefs_within`. Only a `contenteditable` of `false` is kept: a
+// hand-written `true` could make part of a non-editable gather list editable,
+// and dehydration discards edits made there.
 static CLEAN_FRAGMENT_HTML: LazyLock<Builder> = LazyLock::new(|| {
     let mut b = Builder::default();
     b.add_tags(&["wc-mermaid", "graphviz-graph", "xref", "input", "iframe"])
-        .clean_content_tags(HashSet::from(["fragment"]))
+        .add_clean_content_tags(&["fragment"])
         .add_allowed_classes(
             "span",
             &[
@@ -1218,17 +1334,39 @@ static CLEAN_FRAGMENT_HTML: LazyLock<Builder> = LazyLock::new(|| {
                 "cc-error",
             ],
         )
+        // Math spans are marked non-editable; see `hydrate_link_content` for
+        // why a gather list's copy must keep this.
+        .add_tag_attributes("span", &["contenteditable"])
         .add_tag_attributes("code", &["class"])
         .add_tag_attributes("input", &["type", "checked", "disabled"])
         .add_tag_attributes(
             "iframe",
             &["width", "height", "src", "allowfullscreen", "frameborder"],
         )
-        .add_tag_attributes("xref", &["contenteditable", "ref"])
+        .add_tag_attributes("xref", &["contenteditable", "data-content", "ref"])
+        .attribute_filter(|_element, attribute, value| {
+            (attribute != "contenteditable" || value == "false").then_some(value.into())
+        })
         .strip_comments(false)
         .link_rel(None);
+    allow_phrasing_attributes(&mut b);
     b
 });
+
+/// Allow the phrasing element attributes which Ammonia's defaults omit, in
+/// every cleaner: `minify` passes all hydrated HTML through `AMMONIA_OPTIONS`,
+/// which would otherwise remove what the other cleaners kept. The HTML standard
+/// requires `value` on `<data>`; without `datetime`, a `<time>`'s text must
+/// itself be a valid date or time.
+fn allow_phrasing_attributes(
+    // The cleaner to update.
+    builder: &mut Builder<'static>,
+) {
+    builder
+        .add_tag_attributes("bdi", &["dir"])
+        .add_tag_attributes("data", &["value"])
+        .add_tag_attributes("time", &["datetime"]);
+}
 
 /// A spec-compliant minifier.
 pub fn minify(html: &str) -> Result<String, FromUtf8Error> {
@@ -1269,26 +1407,9 @@ pub fn source_to_codechat_for_web_string(
     // file by searching the current directory, then all its parents, for a file
     // named `toc.md`.
     let path_to_toc = find_path_to_toc(file_path);
-    let cache: Option<Arc<Mutex<Cache>>> = path_to_toc.as_ref().map(|path_to_toc| {
-        // The project root is the directory containing `toc.md`. `path_to_toc`
-        // is relative to the file's directory; canonicalize the combination so
-        // that every file in a project keys the same cache, and different
-        // projects key different caches.
-        let toc_path = file_path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join(path_to_toc);
-        let root = toc_path
-            .parent()
-            .map_or_else(PathBuf::new, Path::to_path_buf);
-        let root = canonicalize(&root).unwrap_or(root);
-        cache
-            .lock()
-            .unwrap()
-            .entry(root.clone())
-            .or_insert_with(|| Arc::new(Mutex::new(Cache::new(root.clone()))))
-            .clone()
-    });
+    let cache = path_to_toc
+        .as_ref()
+        .map(|path_to_toc| project_cache(cache, file_path, path_to_toc));
 
     Ok((
         match source_to_codechat_for_web(file_contents, file_path, version, is_toc, cache) {
@@ -1338,13 +1459,15 @@ fn markdown_to_html(markdown: &str) -> String {
 // something that's unlike to appear in source code.
 pub const UNICODE_CURSOR_MARKER: char = '\u{E83B}';
 
-/// Use html5ever to parse a string containing HTML to a DOM tree.
+/// Use html5ever to parse a string containing HTML to a DOM tree. This HTML is
+/// the contents of a doc block or document, not a complete HTML document, so
+/// parse it as a fragment in the context of a `<body>` tag.
 fn html_to_dom(
     html: &str,
     // See the same parameter from `doc_block_html_to_markdown`.
     dom_location: Option<&(Vec<usize>, usize)>,
 ) -> io::Result<Rc<Node>> {
-    let dom = parse_document(
+    let dom = parse_fragment(
         RcDom::default(),
         ParseOpts {
             tree_builder: TreeBuilderOpts {
@@ -1353,6 +1476,9 @@ fn html_to_dom(
             },
             ..Default::default()
         },
+        QualName::new(None, ns!(html), LocalName::from("body")),
+        vec![],
+        true,
     )
     .from_utf8()
     .read_from(&mut html.as_bytes())?;
@@ -1364,7 +1490,7 @@ fn html_to_dom(
         // last index is the UTF-16 offset with the text contents to insert a
         // `UNICODE_CURSOR_MARKER` character. Any failures (index exceeds number
         // of nodes, etc.) use an approximation where possible.
-        let mut current_node = get_dom_body(&dom.document);
+        let mut current_node = get_dom_root(&dom.document);
         'outer: for &offset in dom_path {
             let next_node = {
                 let children = current_node.children.borrow();
@@ -1404,12 +1530,12 @@ pub fn transform_html<T: FnOnce(&Rc<Node>)>(html: &str, transform: T) -> io::Res
 pub fn dom_to_html(dom: &Rc<Node>) -> io::Result<String> {
     // Serialize the transformed DOM back to a string.
     let so = SerializeOpts {
-        // Don't include the body node in the output.
+        // Don't include the root node in the output.
         traversal_scope: TraversalScope::ChildrenOnly(None),
         ..Default::default()
     };
     let mut bytes = vec![];
-    serialize(&mut bytes, &SerializableHandle::from(get_dom_body(dom)), so)?;
+    serialize(&mut bytes, &SerializableHandle::from(get_dom_root(dom)), so)?;
     let html_out = String::from_utf8(bytes).map_err(io::Error::other)?;
 
     Ok(html_out)
@@ -1428,57 +1554,151 @@ fn node_inner_html(node: &Rc<Node>) -> io::Result<String> {
     String::from_utf8(bytes).map_err(io::Error::other)
 }
 
-/// Get the body element from a top-level DOM.
-fn get_dom_body(document: &Rc<Node>) -> Rc<Node> {
-    // HTML is:
-    //
-    // ```html
-    // <html>   <-- element 0
-    //  <head>...</head>
-    //  <body>...</body>  <-- element 1
-    // </html>
-    // ```
-    document.children.borrow()[0].children.borrow()[1].clone()
+/// Get the element containing the parsed HTML from a top-level DOM. A parsed
+/// fragment has no `<head>` or `<body>`; instead, its nodes are the direct
+/// children of a single root `<html>` element.
+fn get_dom_root(
+    // The document node of a DOM returned by `html_to_dom`.
+    document: &Rc<Node>,
+    // The root `<html>` element.
+) -> Rc<Node> {
+    document.children.borrow()[0].clone()
 }
 
-// HTML produced from Markdown needs additional processing, termed hydration:
-//
-// * Transform math, Mermaid, GraphViz, etc. nodes.
-// * Hydrate cross-references, fragments, and gather elements from the project
-//   cache.
-// * (Eventually) record document structure information.
-// * (Eventually) fill in autocomplete fields.
-//
-// Hydration is layered (see the `Design` section in `cache.rs`); the layers
-// which depend on fragment contents (gather lists) can only run after doc
-// blocks are finalized, so hydration is split into phases:
-//
-// 1. `hydrate_dom`: collect facts from the DOM, commit them to the cache, then
-//    patch `<xref>` contents and `<fragment>` backlinks.
-// 2. `store_fragment_contents`: once each doc block's hydrated HTML is known,
-//    store each fragment's content in the cache.
-// 3. `hydrate_gathers`: insert each gather element's list of fragment contents,
-//    now all present in the cache.
-//
-// This function runs all three phases for a Markdown document, where phase 2
-// needs no doc block data (fragments aren't allowed in Markdown documents, so
-// every fragment's content is an error message).
+/// Parse the HTML of all doc blocks to one DOM, parsing each doc block on its
+/// own, so that anything it leaves open closes where it ends. To html5ever, the
+/// blank line in a separator means nothing: in a single parse, an open tag or
+/// comment absorbs the separators and doc blocks after it, while an open
+/// `<table>` moves them in front of it. The Client likewise renders each doc
+/// block separately. Text before the first separator isn't a doc block.
+///
+/// Markdown conversion may still hide the separators of later doc blocks: a
+/// fenced code block opened by a fence longer than the separator's stays open.
+/// Report this here, since hydration would otherwise commit the facts of the
+/// remaining doc blocks to the cache, dropping any targets the hidden doc
+/// blocks contain.
+fn doc_blocks_to_dom(
+    // The HTML of all doc blocks, with fences removed and each preceded by its
+    // separator.
+    html: &str,
+    // The number of doc blocks this HTML was produced from.
+    doc_block_count: usize,
+    // The DOM holding each separator followed by its doc block.
+) -> io::Result<Rc<Node>> {
+    let mut doc_block_bounds: Vec<usize> = DOC_BLOCK_SEPARATOR_SPLIT_REGEX
+        .find_iter(html)
+        .map(|separator| separator.start())
+        .collect();
+    if doc_block_bounds.len() != doc_block_count {
+        return Err(io::Error::other(
+            "because an unclosed code block hides later doc blocks",
+        ));
+    }
+    doc_block_bounds.push(html.len());
+    let mut children = Vec::new();
+    for bounds in doc_block_bounds.windows(2) {
+        children.extend(parse_doc_block(&html[bounds[0]..bounds[1]])?);
+    }
+    nodes_to_dom(children)
+}
+
+/// Parse one doc block or Markdown document, reporting an error if an unclosed
+/// tag would lose the text after it. html5ever gives no sign of this: it
+/// discards a tag still open at the end of its input (such as one with an
+/// unterminated attribute) along with everything that tag absorbed, while a raw
+/// text element or `<template>` holds the rest of the input in a form which a
+/// save erases or corrupts. So, parse this HTML followed by a sentinel element,
+/// then see what became of the sentinel. This runs before hydration commits any
+/// facts, so an error leaves the cache alone. It can't detect text absorbed by
+/// an attribute which a later quote closes, since the sentinel then survives.
+fn parse_doc_block(
+    // The HTML to parse.
+    html: &str,
+    // The parsed nodes, which contain no trace of the sentinel.
+) -> io::Result<Vec<Rc<Node>>> {
+    let mut nodes = parse_html_fragment(&format!(
+        "{html}<{DOC_BLOCK_SENTINEL}></{DOC_BLOCK_SENTINEL}>"
+    ))?;
+    // The sentinel is the last top-level node only if nothing was left open.
+    if nodes
+        .last()
+        .is_some_and(|node| get_node_tag_name(node) == Some(DOC_BLOCK_SENTINEL))
+    {
+        nodes.pop();
+        return Ok(nodes);
+    }
+    // The sentinel is inside an open element or comment, or in front of an open
+    // `<table>`. Anything before it survived, so what's open can safely close
+    // here. Reparse instead of removing the sentinel: a comment's contents are
+    // immutable, and after `<p><b>x</p>`, html5ever opens a new `<b>` around
+    // the sentinel, which would remain.
+    if nodes.iter().any(contains_sentinel) {
+        return parse_html_fragment(html);
+    }
+    Err(io::Error::other(
+        "because an unclosed tag hides the text after it",
+    ))
+}
+
+/// Report whether a tree holds the sentinel, as an element or in a comment.
+/// `<template>` contents aren't among a node's children, so this doesn't search
+/// them; `parse_doc_block` must report text hidden there.
+fn contains_sentinel(
+    // The root of the tree to search.
+    node: &Rc<Node>,
+    // True if this tree holds the sentinel.
+) -> bool {
+    let is_sentinel = match &node.data {
+        NodeData::Comment { contents } => contents.contains(DOC_BLOCK_SENTINEL),
+        _ => get_node_tag_name(node) == Some(DOC_BLOCK_SENTINEL),
+    };
+    is_sentinel || node.children.borrow().iter().any(contains_sentinel)
+}
+
+/// <h3 id="cc-HfGbqqRaWs">hydrate_html</h3>
+///
+/// HTML produced from Markdown needs additional processing, termed hydration:
+///
+/// * Transform math, Mermaid, GraphViz, etc. nodes.
+/// * Hydrate cross-references, fragments, and gather elements from the project
+///   cache.
+/// * (Eventually) record document structure information.
+/// * (Eventually) fill in autocomplete fields.
+///
+/// Hydration is layered (see <xref ref="cc-P-g5o100jN"></xref>); the layers
+/// which depend on fragment contents (gather lists) can only run after doc
+/// blocks are finalized, so hydration is split into phases:
+///
+/// 1. `hydrate_dom`: collect facts from the DOM, commit them to the cache, then
+///    patch `<xref>` contents and `<fragment>` backlinks.
+/// 2. `store_fragment_contents`: once each doc block's hydrated HTML is known,
+///    store each fragment's content in the cache.
+/// 3. `hydrate_gathers`: insert each gather element's list of fragment
+///    contents, now all present in the cache.
+///
+/// Phases 1 and 2 update the cache, and each update may outdate other files;
+/// `Cache::mark_outdated` sees that every outdated file is re-rendered.
+///
+/// This function runs all three phases for a Markdown document, where phase 2
+/// needs no doc block data (fragments aren't allowed in Markdown documents, so
+/// every fragment's content is an error message).
 fn hydrate_html(html: &str, file: &Path, cache: &Arc<Mutex<Cache>>) -> io::Result<String> {
-    let (dom, walk_context) = hydrate_dom(html, file, cache, true)?;
+    let dom = nodes_to_dom(parse_doc_block(html)?)?;
+    let (dom, walk_context) = hydrate_dom(dom, file, cache, true)?;
     store_fragment_contents(&walk_context, None, cache);
     hydrate_gathers(&walk_context, cache)?;
     dom_to_html(&dom)
 }
 
-/// Phase 1 of hydration: parse the HTML, walk the DOM (transforming
-/// math/Mermaid/GraphViz and collecting cacheable facts), commit the facts to
-/// the cache, then patch the content the commit makes available: each
-/// `<xref>`'s link and each `<fragment>`'s backlinks (or error messages).
-/// Gather lists are *not* inserted here; they depend on fragment contents,
-/// which aren't final until doc blocks are (see `hydrate_gathers`).
+/// Phase 1 of hydration: walk the DOM (transforming math/Mermaid/GraphViz and
+/// collecting cacheable facts), commit the facts to the cache, then patch the
+/// content the commit makes available: each `<xref>`'s link and each
+/// `<fragment>`'s backlinks (or error messages). Gather lists are *not*
+/// inserted here; they depend on fragment contents, which aren't final until
+/// doc blocks are (see `hydrate_gathers`).
 fn hydrate_dom(
-    // The HTML to hydrate.
-    html: &str,
+    // The parsed HTML to hydrate.
+    dom: Rc<Node>,
     // The file this HTML was produced from.
     file: &Path,
     // The cache for the project containing this file.
@@ -1487,21 +1707,24 @@ fn hydrate_dom(
     is_markdown: bool,
     // The parsed, patched DOM plus the walk results needed by later phases.
 ) -> io::Result<(Rc<Node>, WalkContext)> {
-    let dom = html_to_dom(html, None)?;
-    // Read the file's metadata and canonicalize its path before taking the
-    // cache lock, so that no I/O happens while the lock is held. The metadata
-    // captures the state of the file whose content is being processed; the
-    // canonicalization satisfies the cache's requirement that all paths are
-    // canonicalized and absolute. (Canonicalization fails for files which don't
-    // exist on disk -- such as tests -- in which case the path is used as-is.)
-    let metadata = file.metadata().ok();
+    // Everything below treats a `<fragment>` as empty, so this comes first.
+    hoist_fragment_content(&dom);
+    // Stamp the file and canonicalize its path before taking the cache lock, so
+    // that no I/O happens while the lock is held. The stamp captures the state
+    // of the file whose content is being processed (the cache's consumer, which
+    // read that content from the file itself, replaces this with the stamp it
+    // took beforehand; see `scan_file` in `cache.rs`); the canonicalization
+    // satisfies the cache's requirement that all paths are canonicalized and
+    // absolute. (Canonicalization fails for files which don't exist on disk --
+    // such as tests -- in which case the path is used as-is.)
+    let stamp = file.metadata().ok().as_ref().map(FileStamp::new);
     let path = canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
     // ### Assign requested ids
     //
     // Replace each `id="*"` with a freshly generated id before facts are
     // collected, so that everything downstream sees a real id. These ids reach
     // the Client but are deliberately kept out of the cache until this file is
-    // written and re-read; see `Auto-assignment of ids` in `cache.rs`.
+    // written and re-read; see `Auto-assignment of ids` in the cache spec.
     let mut auto_ids: HashSet<String> = HashSet::new();
     {
         let cache_guard = cache.lock().unwrap();
@@ -1512,7 +1735,8 @@ fn hydrate_dom(
     // Walk the DOM, collecting all cacheable facts -- targets,
     // cross-references, fragments, and gather elements -- without touching the
     // cache. This keeps the non-`Send` DOM types out of the cache and off its
-    // critical section; see the design discussion in `cache.rs`.
+    // critical section. The walk skips the content the cache generates (see
+    // `walk_skips_descendants`), so hydration never feeds back into the facts.
     let mut walk_context = WalkContext {
         facts: FileFacts::default(),
         path,
@@ -1532,22 +1756,20 @@ fn hydrate_dom(
     // diffs them against the file's previous state: added, deleted, and
     // modified targets and fragments mark the files which depend on them as
     // outdated, this file is linked to every id it references, and duplicate
-    // ids are recorded.
+    // ids are recorded. The commit also sees that each outdated file is
+    // re-rendered; see `Cache::mark_outdated`.
     let mut cache_guard = cache.lock().unwrap();
-    // TODO: schedule reprocessing for each file in `commit.outdated`.
-    let _commit = cache_guard.commit_file(
+    cache_guard.commit_file(
         &walk_context.path,
-        metadata,
+        stamp,
         mem::take(&mut walk_context.facts),
     );
     // ### Patch cross-references
     //
-    // Layer 2: each `<xref>`'s content depends only on its target's inner HTML,
-    // which the commit just placed in the cache.
-    for (id, node) in &walk_context.xrefs {
-        set_attr(node, "contenteditable", "false");
-        let children = xref_content(&cache_guard, id, &walk_context.path)?;
-        set_element_children(node, children);
+    // Layer 2: each `<xref>`'s content depends only on its optional content and
+    // its target's inner HTML, which the commit just placed in the cache.
+    for node in &walk_context.xrefs {
+        hydrate_source_xref(&cache_guard, node, &walk_context.path)?;
     }
     // ### Patch fragment backlinks
     //
@@ -1582,10 +1804,32 @@ fn hydrate_dom(
     Ok((dom, walk_context))
 }
 
+/// Move anything inside a `<fragment>` to just after it. Hydration replaces a
+/// fragment's children and dehydration empties it, so this content would
+/// otherwise be erased on the next save; a missing `</fragment>` causes this.
+/// <fragment id="cc-St8Bme4paE"></fragment>
+fn hoist_fragment_content(
+    // The node whose descendants are processed.
+    node: &Rc<Node>,
+) {
+    let mut children = Vec::new();
+    for child in node.children.take() {
+        hoist_fragment_content(&child);
+        let content = if get_node_tag_name(&child) == Some("fragment") {
+            child.children.take()
+        } else {
+            Vec::new()
+        };
+        children.push(child);
+        children.extend(content);
+    }
+    set_element_children(node, children);
+}
+
 /// Replace every `id="*"` -- a request that the cache assign an id -- with a
-/// freshly generated one, recording the ids assigned. Per the spec in
-/// `cache.rs`, these ids are placed in the HTML but not recorded in the cache;
-/// the fact collection walk uses the recorded set to skip them.
+/// freshly generated one, recording the ids assigned. Per the cache spec, these
+/// ids are placed in the HTML but not recorded in the cache; the fact
+/// collection walk uses the recorded set to skip them.
 fn assign_auto_ids(
     // The node whose descendants are scanned.
     node: &Rc<Node>,
@@ -1596,8 +1840,8 @@ fn assign_auto_ids(
     assigned: &mut HashSet<String>,
 ) {
     for child in node.children.borrow().iter() {
-        // An `<xref>` doesn't allow an `id`, so it gets no auto-assigned one
-        // either; a `<fragment>`, a target, and a gather element all do.
+        // Hydration strips an `<xref>`'s `id`, so it gets no auto-assigned one;
+        // a `<fragment>`, a target, and a gather element all do.
         if get_node_tag_name(child) != Some("xref")
             && get_attr_value(child, "id").as_deref() == Some(AUTO_ID)
         {
@@ -1605,14 +1849,108 @@ fn assign_auto_ids(
             set_attr(child, "id", &id);
             assigned.insert(id);
         }
-        // Skip content the cache generates, for the reason given in
-        // `hydrating_walk_node`.
-        let skip_descend = matches!(get_node_tag_name(child), Some("xref" | "fragment"))
-            || is_gather_items_div(child);
-        if !skip_descend {
+        if !walk_skips_descendants(child) {
             assign_auto_ids(child, cache, assigned);
         }
     }
+}
+
+/// Hydrate one `<xref>` as it appears in the source, holding its optional
+/// content as parsed: save that content in `data-content`, overwriting any
+/// value there, and strip every attribute but `ref`, then hydrate the `<xref>`
+/// as `hydrate_xref` does. Dehydration restores the content from
+/// `data-content`; see <xref ref="cc-HZyE2Bv-eI"></xref>.
+///
+/// The saved content is attribute-encoded, so that the attribute's value holds
+/// no `<` or `>`. The `SAFE_FOR_XML` check in
+/// [DOMPurify](https://github.com/cure53/DOMPurify), which TinyMCE uses to
+/// sanitize attributes, removes an attribute whose value contains `-->` or a
+/// closing tag such as `</title`, either of which optional content may hold.
+/// `optional_content` decodes it.
+/// <fragment id="cc-BHC6fJQ8bU"></fragment>
+fn hydrate_source_xref(
+    // The cache, already locked by the caller.
+    cache: &Cache,
+    // The `<xref>` element.
+    node: &Rc<Node>,
+    // The canonicalized path of the file the `<xref>` is rendered in, from
+    // which its link leads.
+    path: &Path,
+    // An error only if the optional content can't be serialized, or the link's
+    // content can't be parsed.
+) -> io::Result<()> {
+    let optional_content = node_inner_html(node)?;
+    if let NodeData::Element { attrs, .. } = &node.data {
+        attrs.borrow_mut().retain(|attr| &*attr.name.local == "ref");
+    }
+    set_attr(
+        node,
+        "data-content",
+        &htmlize::escape_attribute(&optional_content),
+    );
+    hydrate_xref(cache, node, path)
+}
+
+/// The optional content of a hydrated `<xref>`, decoded from its
+/// `data-content` attribute; see `hydrate_source_xref`.
+fn optional_content(
+    // The hydrated `<xref>` element.
+    node: &Rc<Node>,
+    // The optional content as parsed, or `None` if `data-content` is missing.
+) -> Option<String> {
+    get_attr_value(node, "data-content")
+        .map(|encoded| htmlize::unescape_attribute(encoded).into_owned())
+}
+
+/// Hydrate one `<xref>` whose optional content is in its `data-content`
+/// attribute: mark it non-editable, then replace its contents with a link to
+/// its target or an error message.
+fn hydrate_xref(
+    // The cache, already locked by the caller.
+    cache: &Cache,
+    // The `<xref>` element.
+    node: &Rc<Node>,
+    // The canonicalized path of the file the `<xref>` is rendered in, from
+    // which its link leads.
+    path: &Path,
+    // An error only if the link's content can't be parsed.
+) -> io::Result<()> {
+    set_attr(node, "contenteditable", "false");
+    let children = xref_content(cache, node, path)?;
+    set_element_children(node, children);
+    Ok(())
+}
+
+/// Re-hydrate every `<xref>` within the given nodes, at any depth, which
+/// hydrated to a link -- from its `data-content`, which `CLEAN_FRAGMENT_HTML`
+/// keeps for this purpose. See `hydrate_gathers` for why gathered content needs
+/// this. Only a link depends on the file it's rendered in; an error message
+/// reads the same anywhere, so an `<xref>` which hydrated to one is left as it
+/// is.
+fn hydrate_xrefs_within(
+    // The cache, already locked by the caller.
+    cache: &Cache,
+    // The nodes to search.
+    nodes: &[Rc<Node>],
+    // The canonicalized path of the file these nodes are rendered in.
+    path: &Path,
+    // An error only if a link's content can't be parsed.
+) -> io::Result<()> {
+    for node in nodes {
+        if get_node_tag_name(node) == Some("xref") {
+            let is_error = node
+                .children
+                .borrow()
+                .iter()
+                .any(|child| has_class(child, "cc-error"));
+            if !is_error {
+                hydrate_xref(cache, node, path)?;
+            }
+        } else {
+            hydrate_xrefs_within(cache, &node.children.borrow(), path)?;
+        }
+    }
+    Ok(())
 }
 
 /// The content of one hydrated `<xref>`: a link to its target, or an error
@@ -1620,28 +1958,43 @@ fn assign_auto_ids(
 fn xref_content(
     // The cache, already locked by the caller.
     cache: &Cache,
-    // The id the cross-reference names.
-    id: &str,
-    // The canonicalized path of the file containing the cross-reference.
+    // The `<xref>` element, whose optional content is in its `data-content`
+    // attribute.
+    node: &Rc<Node>,
+    // The canonicalized path of the file the cross-reference is rendered in.
     path: &Path,
     // The nodes to place inside the `<xref>` element.
 ) -> io::Result<Vec<Rc<Node>>> {
-    if !is_css_identifier(id) {
+    let Some(id) = get_attr_value(node, "ref") else {
+        return Ok(vec![error_span(
+            "a cross-reference requires a \"ref\" attribute",
+        )]);
+    };
+    if !is_css_identifier(&id) {
         return Ok(vec![error_span(&format!(
             "\"{id}\" is not a valid CSS identifier"
         ))]);
     }
-    Ok(match cache.resolve_id(id) {
+    Ok(match cache.resolve_id(&id) {
         IdResolution::Target {
             path: target_path,
             target,
         } => {
             let href = format!("{}#{id}", relative_url(path, target_path));
-            vec![new_element(
-                "a",
-                vec![("href", href)],
-                parse_html_fragment(&target.inner_html)?,
-            )]
+            // The link's content is the hydrated optional content, unless that
+            // is blank; then it's the target's hydrated inner HTML. Blank
+            // optional content hydrates to blank content, so it isn't hydrated.
+            // ASCII whitespace is exactly what HTML considers whitespace.
+            let optional_content = optional_content(node).unwrap_or_default();
+            let mut content = if optional_content.trim_ascii().is_empty() {
+                vec![]
+            } else {
+                hydrate_link_content(&optional_content)?
+            };
+            if is_blank(&content) {
+                content = hydrate_link_content(&target.inner_html)?;
+            }
+            vec![new_element("a", vec![("href", href)], content)]
         }
         IdResolution::Fragment { .. } => vec![error_span(&format!(
             "id \"{id}\" names a fragment; a cross-reference must name a target or gather element"
@@ -1650,6 +2003,42 @@ fn xref_content(
         IdResolution::Multiple(_) => vec![error_span(&format!(
             "id \"{id}\" is defined more than once"
         ))],
+    })
+}
+
+/// Turn a cross-reference's optional content, or a target's inner HTML, into
+/// the content of a link, per <xref ref="cc-HZyE2Bv-eI"></xref>: clean it, then
+/// hydrate it so that its math renders. Cleaning strips a code block's `<pre>`
+/// and `language-*` class, so hydration never produces a Mermaid or GraphViz
+/// diagram here. The result must keep the `contenteditable` attribute which
+/// math hydration adds: TinyMCE adds it to anything with the `mceNonEditable`
+/// class, so without it the Client's copy of this link never matches a
+/// re-translation (see `compare_html` in `translation.rs`), sending the Client
+/// a re-translation after each save. A target's inner HTML is stored before
+/// hydration, so this runs each time it's rendered, while the caller holds the
+/// project's cache lock.
+fn hydrate_link_content(
+    // The optional content as parsed, or a target's stored inner HTML.
+    content: &str,
+    // The detached nodes of the link's content.
+) -> io::Result<Vec<Rc<Node>>> {
+    let dom = html_to_dom(&CLEAN_LINK_CONTENT_HTML.clean(content).to_string(), None)?;
+    hydrate_descendants(&dom);
+    Ok(take_dom_nodes(&dom))
+}
+
+/// Report whether a link's content is blank, which
+/// <xref ref="cc-HZyE2Bv-eI"></xref> defines as serializing to nothing but
+/// whitespace. Any node other than a text node serializes to markup, which
+/// isn't whitespace.
+fn is_blank(
+    // The link's content.
+    nodes: &[Rc<Node>],
+    // True if this content is blank.
+) -> bool {
+    nodes.iter().all(|node| match &node.data {
+        NodeData::Text { contents } => contents.borrow().trim_ascii().is_empty(),
+        _ => false,
     })
 }
 
@@ -1678,7 +2067,7 @@ fn fragment_backlinks(
         children.push(new_element(
             "a",
             vec![("href", href)],
-            parse_html_fragment(&backlink.target.inner_html)?,
+            hydrate_link_content(&backlink.target.inner_html)?,
         ));
     }
     Ok(children)
@@ -1698,8 +2087,14 @@ fn store_fragment_contents(
     cache: &Arc<Mutex<Cache>>,
 ) {
     let mut cache_guard = cache.lock().unwrap();
+    // The ids whose content this pass has stored. Duplicates within this file
+    // share one entry in the cache, which holds the first in document order
+    // (see `Cache::commit_file`); storing each duplicate's content in turn
+    // would instead change that entry twice per pass, outdating every file
+    // which gathers the id each time this file is processed.
+    let mut stored_ids: HashSet<&str> = HashSet::new();
     for fragment in &walk_context.fragments {
-        if !fragment.cached {
+        if !fragment.cached || !stored_ids.insert(&fragment.id) {
             continue;
         }
         let content = if let Some(message) = &fragment.error {
@@ -1711,26 +2106,24 @@ fn store_fragment_contents(
             // `error` set during the walk.
             error_html("fragments are not allowed in Markdown documents")
         };
-        // TODO: schedule reprocessing for each outdated file returned here.
-        let _outdated =
-            cache_guard.update_fragment_content(&walk_context.path, &fragment.id, content);
+        cache_guard.update_fragment_content(&walk_context.path, &fragment.id, content);
     }
 }
 
 /// Render one fragment's content: the hydrated HTML of the code/doc blocks it
-/// encloses, cleaned per the spec in `cache.rs`. Per that spec, the rendering
+/// encloses, cleaned per the cache spec. Per that spec, the rendering
 /// reproduces the layout of the source it came from: each doc block carries the
-/// indent it had there, each line of a code block and the first line of each doc
-/// block are preceded by their line numbers, and equal indents in the source
-/// line up in the rendering.
+/// indent it had there, each line of a code block and the first line of each
+/// doc block are preceded by their line numbers, and equal indents in the
+/// source line up in the rendering.
 ///
 /// ### Why a doc block's indent and a code block are `<pre>`s
 ///
 /// The whitespace in those two *is* the layout, so everything which rewrites
-/// this HTML on its way to the screen must be told to leave it alone -- and both
-/// TinyMCE and the minifier key whitespace sensitivity on the tag name, with no
-/// class- or selector-based equivalent. (`CodeChat-doc-indent` needs no such
-/// treatment: the Client builds it outside the TinyMCE editable region, so
+/// this HTML on its way to the screen must be told to leave it alone -- and
+/// both TinyMCE and the minifier key whitespace sensitivity on the tag name,
+/// with no class- or selector-based equivalent. (`CodeChat-doc-indent` needs no
+/// such treatment: the Client builds it outside the TinyMCE editable region, so
 /// nothing rewrites it.) Of the tag names both tools treat as
 /// whitespace-sensitive by default, `pre` is the one which fits, and each tool
 /// extends that treatment to everything nested inside it, covering the line
@@ -1811,8 +2204,8 @@ fn render_fragment_content(
                     // to line up with the code around it. Only the doc block's
                     // first line is numbered -- the block's remaining source
                     // lines have no fixed correspondence to the lines its
-                    // rendered contents occupy, since the comment delimiters are
-                    // gone and the text reflows.
+                    // rendered contents occupy, since the comment delimiters
+                    // are gone and the text reflows.
                     content.push_str(
                         "<pre class=\"cc-fragment-indent\"><span class=\"cc-line-number\">",
                     );
@@ -1912,7 +2305,17 @@ fn hydrate_gathers(
                             new_text(":"),
                         ],
                     ));
-                    items.extend(parse_html_fragment(&fragment.content)?);
+                    // The fragment's content was hydrated in the fragment's
+                    // file, so each cross-reference within it links from there;
+                    // re-hydrate them to link from this file instead. This file
+                    // needn't depend on their targets: the fragment's stored
+                    // content embeds everything about a target which this
+                    // re-hydration reads, so any change to a target which
+                    // alters it also changes that content, which outdates this
+                    // file.
+                    let content = parse_html_fragment(&fragment.content)?;
+                    hydrate_xrefs_within(&cache_guard, &content, &walk_context.path)?;
+                    items.extend(content);
                 }
                 IdResolution::Target { .. } => items.push(error_span(&format!(
                     "id \"{id}\" names a target, not a fragment"
@@ -2012,7 +2415,7 @@ fn new_element(
     children: Vec<Rc<Node>>,
 ) -> Rc<Node> {
     let node = Node::new(NodeData::Element {
-        name: QualName::new(None, Namespace::from(""), LocalName::from(tag)),
+        name: QualName::new(None, ns!(html), LocalName::from(tag)),
         attrs: RefCell::new(
             attrs
                 .into_iter()
@@ -2047,14 +2450,32 @@ fn set_element_children(node: &Rc<Node>, children: Vec<Rc<Node>>) {
 /// Parse an HTML string into a list of detached nodes, ready to insert into
 /// another DOM.
 fn parse_html_fragment(html: &str) -> io::Result<Vec<Rc<Node>>> {
-    let dom = html_to_dom(html, None)?;
-    let body = get_dom_body(&dom);
-    let children: Vec<Rc<Node>> = body.children.borrow().clone();
-    body.children.borrow_mut().clear();
+    Ok(take_dom_nodes(&html_to_dom(html, None)?))
+}
+
+/// Remove the top-level nodes from a DOM, detaching them so that they're ready
+/// to insert into another DOM; this is the inverse of `nodes_to_dom`.
+fn take_dom_nodes(
+    // A DOM returned by `html_to_dom`.
+    dom: &Rc<Node>,
+    // The detached nodes.
+) -> Vec<Rc<Node>> {
+    let children = get_dom_root(dom).children.take();
     for child in &children {
         child.parent.set(None);
     }
-    Ok(children)
+    children
+}
+
+/// Build a DOM from detached nodes, such as `parse_html_fragment` returns.
+fn nodes_to_dom(
+    // The nodes to place at the top level of the DOM.
+    nodes: Vec<Rc<Node>>,
+    // A DOM in the same form that `html_to_dom` returns.
+) -> io::Result<Rc<Node>> {
+    let dom = html_to_dom("", None)?;
+    set_element_children(&get_dom_root(&dom), nodes);
+    Ok(dom)
 }
 
 /// Insert `sibling` immediately after `node` in `node`'s parent.
@@ -2135,6 +2556,21 @@ fn is_gather_items_div(node: &Rc<Node>) -> bool {
     get_node_tag_name(node) == Some("div") && has_class(node, "cc-gather-items")
 }
 
+/// Determine if a hydrating walk must not descend into a node. The cache
+/// generates the contents of a hydrated gather list, and facts must never be
+/// collected from generated content. (Such content only appears here if
+/// hand-written source contains it; dehydration removes it from saved files.)
+/// An `<xref>`'s optional content never defines a target, gather element,
+/// cross-reference, or fragment, since cleaning strips each from the link it
+/// becomes; see <xref ref="cc-HZyE2Bv-eI"></xref>.
+fn walk_skips_descendants(
+    // The node the walk just visited.
+    node: &Rc<Node>,
+    // True if the walk must not visit this node's descendants.
+) -> bool {
+    get_node_tag_name(node) == Some("xref") || is_gather_items_div(node)
+}
+
 // Get the value of an attribute on an element node.
 fn get_attr_value(node: &Rc<Node>, attr_name: &str) -> Option<String> {
     if let NodeData::Element { attrs, .. } = &node.data {
@@ -2175,9 +2611,9 @@ struct WalkContext {
     /// These are excluded from `facts`: they belong to the cache only after the
     /// file carrying them is written and re-read.
     auto_ids: HashSet<String>,
-    /// Each cross-reference found: its destination id and its `<xref>` node,
-    /// kept so the generated contents can be patched after the cache commit.
-    xrefs: Vec<(String, Rc<Node>)>,
+    /// Each cross-reference's `<xref>` node, kept so the generated contents can
+    /// be patched after the cache commit.
+    xrefs: Vec<Rc<Node>>,
     /// Each fragment found, with everything the later hydration phases need.
     fragments: Vec<FragmentHydration>,
     /// DOM for all gather elements, i.e. targets with a non-empty
@@ -2200,7 +2636,7 @@ struct WalkContext {
 struct FragmentHydration {
     /// The fragment's DOM node.
     node: Rc<Node>,
-    /// The fragment's id.
+    /// The fragment's id; empty if it has none.
     id: String,
     /// The index of the fragment's first code/doc block; see
     /// `FragmentFact::doc_block_start_index`.
@@ -2209,13 +2645,14 @@ struct FragmentHydration {
     /// number of blocks in the document; see
     /// `FragmentFact::code_doc_block_end_index`.
     end: usize,
-    /// When set, the fragment is in an error state detected during the walk
-    /// (fragment in a Markdown document, or an unparsable `following`
-    /// attribute): the message replaces both the hydrated tag content and the
-    /// cached fragment content.
+    /// When set, the fragment is in an error state detected during the walk (a
+    /// missing or invalid id, a fragment in a Markdown document, or an
+    /// unparsable `following` attribute): the message replaces both the
+    /// hydrated tag content and the cached fragment content.
     error: Option<String>,
     /// False when the fragment wasn't recorded in `FileFacts` (its id is
-    /// invalid), so no content may be stored for it.
+    /// missing, invalid, or auto-assigned during this pass), so no content may
+    /// be stored for it.
     cached: bool,
 }
 
@@ -2223,57 +2660,7 @@ struct FragmentHydration {
 #[allow(clippy::too_many_lines)]
 fn hydrating_walk_node(node: &Rc<Node>, mut walk_context: WalkContext) -> io::Result<WalkContext> {
     for child in node.children.borrow_mut().iter_mut() {
-        let possible_replacement_child =
-        // Perform replacements of GraphViz and Mermaid graphs:
-        //
-        // Look for a `<pre>` tag
-        if get_node_tag_name(child) == Some("pre")
-            // with no attributes
-            && let NodeData::Element {
-                attrs: ref_child_attrs, ..
-            } = &child.data
-            && ref_child_attrs.borrow().is_empty()
-            // with one `<code>` child
-            && let code_children = child.children.borrow()
-            && code_children.len() == 1
-            && let code_child = code_children.iter().next().unwrap()
-            && get_node_tag_name(code_child) == Some("code")
-            // with only a `class=language-mermaid/graphviz` attribute
-            && let NodeData::Element {
-                attrs: ref_code_child_attrs, ..
-            } = &code_child.data
-            && let code_child_attrs = ref_code_child_attrs.borrow()
-            && code_child_attrs.len() == 1
-            && let Some(attr) = code_child_attrs.iter().next()
-            && *attr.name.local == *"class"
-            && let Some(element_name) = CODE_BLOCK_LANGUAGE_TO_CUSTOM_ELEMENT.get(&*attr.value)
-            // with only one Text child
-            && let text_children = &code_child.children.borrow()
-            && text_children.len() == 1
-            && let Some(text_child) = text_children.iter().next()
-            && let NodeData::Text { .. } = &text_child.data
-        {
-            // Make the parent node a `element_name` node, with the child's
-            // text.
-            let wc_mermaid = Node::new(NodeData::Element {
-                name: QualName::new(None, Namespace::from(""), LocalName::from(*element_name)),
-                attrs: RefCell::new(vec![]),
-                template_contents: RefCell::new(None),
-                mathml_annotation_xml_integration_point: false,
-            });
-            wc_mermaid.children.borrow_mut().push(text_child.clone());
-            Some(wc_mermaid)
-        } else {
-            // See if this is a math node to replace; if not, this returns
-            // `None`.
-            replace_math_node(child, true)
-        };
-
-        // Replace the child if we found a replacement.
-        if let Some(replacement_child) = possible_replacement_child {
-            replacement_child.parent.set(Some(Rc::downgrade(node)));
-            *child = replacement_child;
-        }
+        hydrate_child(node, child);
 
         // Analyze this node for cacheable data.
         if let Some(tag_name) = get_node_tag_name(child) {
@@ -2287,19 +2674,19 @@ fn hydrating_walk_node(node: &Rc<Node>, mut walk_context: WalkContext) -> io::Re
                 walk_context.doc_block_index = index;
             } else if tag_name == "xref" {
                 // A cross reference: record the referenced id as a fact, and
-                // keep the node so its generated contents can be filled in
-                // after the cache commit. Note that this element doesn't allow
-                // an `id` attribute, so it's never a target.
+                // keep the node so its contents can be hydrated after the cache
+                // commit -- to an error message, if it lacks a `ref`. Note that
+                // this element is never a target; hydration strips an `id`
+                // attribute from it. <fragment id="cc-49851a1jdJ"></fragment>
                 if let Some(ref_id) = get_attr_value(child, "ref") {
-                    walk_context.facts.xrefs.push(ref_id.clone());
-                    walk_context.xrefs.push((ref_id, child.clone()));
+                    walk_context.facts.xrefs.push(ref_id);
                 }
+                walk_context.xrefs.push(child.clone());
             } else if tag_name == "fragment" {
-                // A fragment; without an id it's meaningless, so it's ignored.
-                // Its content can't be determined yet -- doc blocks aren't
-                // finalized during the walk -- so the caller stores it later
-                // via `Cache::update_fragment_content`.
-                if let Some(id) = id {
+                // A fragment. Its content can't be determined yet -- doc blocks
+                // aren't finalized during the walk -- so the caller stores it
+                // later via `Cache::update_fragment_content`.
+                if let Some(id) = id.filter(|id| !id.is_empty()) {
                     // The `following` attribute selects how many code/doc
                     // blocks after the current doc block the fragment encloses;
                     // the default is 1.
@@ -2335,23 +2722,34 @@ fn hydrating_walk_node(node: &Rc<Node>, mut walk_context: WalkContext) -> io::Re
                         (following_error, true)
                     };
                     let cached = cached && !walk_context.auto_ids.contains(&id);
+                    let end = walk_context.doc_block_index.saturating_add(following);
                     if cached {
                         walk_context.facts.fragments.push(FragmentFact {
                             id: id.clone(),
                             line: 0,
-                            doc_block_start_index: walk_context.doc_block_index,
-                            code_doc_block_end_index: walk_context
-                                .doc_block_index
-                                .saturating_add(following),
+                            _doc_block_start_index: walk_context.doc_block_index,
+                            _code_doc_block_end_index: end,
                         });
                     }
                     walk_context.fragments.push(FragmentHydration {
                         node: child.clone(),
                         id,
                         start: walk_context.doc_block_index,
-                        end: walk_context.doc_block_index + following,
+                        end,
                         error,
                         cached,
+                    });
+                } else {
+                    // A fragment without an id: display an error requesting the
+                    // missing id, per the cache spec. Lacking an id, it can't
+                    // be cached.
+                    walk_context.fragments.push(FragmentHydration {
+                        node: child.clone(),
+                        id: String::new(),
+                        start: walk_context.doc_block_index,
+                        end: walk_context.doc_block_index,
+                        error: Some("a fragment requires an \"id\" attribute".to_string()),
+                        cached: false,
                     });
                 }
             } else if let Some(id) = id
@@ -2380,15 +2778,15 @@ fn hydrating_walk_node(node: &Rc<Node>, mut walk_context: WalkContext) -> io::Re
                             id,
                             // Clean the inner HTML for storage; note that it's
                             // captured before any hydration of descendants, per
-                            // the spec in `cache.rs`.
-                            inner_html: CLEAN_TARGET_HTML
+                            // the cache spec.
+                            inner_html: CLEAN_LINK_CONTENT_HTML
                                 .clean(&node_inner_html(child)?)
                                 .to_string(),
                             // Line numbers aren't available until the
                             // pulldown-cmark HTML writer preserves them; see
                             // the TODO in `cache.rs`.
                             line: 0,
-                            doc_block_index: walk_context.doc_block_index,
+                            _doc_block_index: walk_context.doc_block_index,
                             gather_ids,
                         });
                     }
@@ -2403,7 +2801,7 @@ fn hydrating_walk_node(node: &Rc<Node>, mut walk_context: WalkContext) -> io::Re
                 }
             } else if get_attr_value(child, "data-gather").is_some() {
                 // `data-gather` on an element without an id: display an error
-                // requesting the missing id, per the spec in `cache.rs`.
+                // requesting the missing id, per the cache spec.
                 walk_context.gathers_error.push((
                     child.clone(),
                     "a gather element requires an \"id\" attribute".to_string(),
@@ -2411,19 +2809,86 @@ fn hydrating_walk_node(node: &Rc<Node>, mut walk_context: WalkContext) -> io::Re
             }
         }
 
-        // Don't descend into elements whose contents the cache generates
-        // (`<xref>`, `<fragment>`, and hydrated gather lists): facts must never
-        // be collected from generated content. (Such content only appears here
-        // if hand-written source contains it; dehydration removes it from saved
-        // files.)
-        let skip_descend = matches!(get_node_tag_name(child), Some("xref" | "fragment"))
-            || is_gather_items_div(child);
-        if !skip_descend {
+        if !walk_skips_descendants(child) {
             walk_context = hydrating_walk_node(child, walk_context)?;
         }
     }
 
     Ok(walk_context)
+}
+
+/// Hydrate each descendant of a node which hydration transforms: math,
+/// Mermaid, and GraphViz. Unlike `hydrating_walk_node`, this collects no facts,
+/// so it suits HTML which defines none.
+fn hydrate_descendants(
+    // The node whose descendants are hydrated.
+    node: &Rc<Node>,
+) {
+    for child in node.children.borrow_mut().iter_mut() {
+        hydrate_child(node, child);
+        hydrate_descendants(child);
+    }
+}
+
+/// Replace one child of a node with its hydrated form if hydration transforms
+/// it: a Mermaid or GraphViz code block, or math.
+fn hydrate_child(
+    // The child's parent.
+    node: &Rc<Node>,
+    // The child, which this replaces.
+    child: &mut Rc<Node>,
+) {
+    let possible_replacement_child =
+    // Perform replacements of GraphViz and Mermaid graphs:
+    //
+    // Look for a `<pre>` tag
+    if get_node_tag_name(child) == Some("pre")
+        // with no attributes
+        && let NodeData::Element {
+            attrs: ref_child_attrs, ..
+        } = &child.data
+        && ref_child_attrs.borrow().is_empty()
+        // with one `<code>` child
+        && let code_children = child.children.borrow()
+        && code_children.len() == 1
+        && let code_child = code_children.iter().next().unwrap()
+        && get_node_tag_name(code_child) == Some("code")
+        // with only a `class=language-mermaid/graphviz` attribute
+        && let NodeData::Element {
+            attrs: ref_code_child_attrs, ..
+        } = &code_child.data
+        && let code_child_attrs = ref_code_child_attrs.borrow()
+        && code_child_attrs.len() == 1
+        && let Some(attr) = code_child_attrs.iter().next()
+        && *attr.name.local == *"class"
+        && let Some(element_name) = CODE_BLOCK_LANGUAGE_TO_CUSTOM_ELEMENT.get(&*attr.value)
+        // with only one Text child
+        && let text_children = &code_child.children.borrow()
+        && text_children.len() == 1
+        && let Some(text_child) = text_children.iter().next()
+        && let NodeData::Text { .. } = &text_child.data
+    {
+        // Make the parent node a `element_name` node, with the child's
+        // text.
+        let wc_mermaid = Node::new(NodeData::Element {
+            name: QualName::new(None, ns!(html), LocalName::from(*element_name)),
+            attrs: RefCell::new(vec![]),
+            template_contents: RefCell::new(None),
+            mathml_annotation_xml_integration_point: false,
+        });
+        wc_mermaid.children.borrow_mut().push(text_child.clone());
+        Some(wc_mermaid)
+    } else {
+        // See if this is a math node to replace; if not, this returns
+        // `None`.
+        replace_math_node(child, true)
+    };
+
+    // Replace the child if we found a replacement.
+    if let Some(replacement_child) = possible_replacement_child {
+        replacement_child.parent.set(Some(Rc::downgrade(node)));
+        *child = replacement_child;
+    }
 }
 
 fn replace_math_node(child: &Rc<Node>, is_hydrate: bool) -> Option<Rc<Node>> {
@@ -2459,7 +2924,7 @@ fn replace_math_node(child: &Rc<Node>, is_hydrate: bool) -> Option<Rc<Node>> {
             // When hydrating, there should only be a `class` attribute.
             if child_attrs_len == 1 {
                 match attr_value_str {
-                    "math math-inline" => Some(("\\(", "\\)", "math math-inline mceNonEditable")),
+                    "math math-inline" => Some((r"\(", r"\)", "math math-inline mceNonEditable")),
                     "math math-display" => Some(("$$", "$$", "math math-display mceNonEditable")),
                     _ => None,
                 }
@@ -2516,7 +2981,7 @@ fn replace_math_node(child: &Rc<Node>, is_hydrate: bool) -> Option<Rc<Node>> {
                 });
             }
             let span = Node::new(NodeData::Element {
-                name: QualName::new(None, Namespace::from(""), LocalName::from("span")),
+                name: QualName::new(None, ns!(html), LocalName::from("span")),
                 attrs: RefCell::new(attrs_vec),
                 template_contents: RefCell::new(None),
                 mathml_annotation_xml_integration_point: false,
@@ -2598,13 +3063,18 @@ pub fn remove_tinymce_data(
     Some(node.clone())
 }
 
-/// Walk a node, dehydrating it by removing TineMCE temporary attributes,
+/// Walk a node, dehydrating it by removing TinyMCE temporary attributes,
 /// changing math to pulldown-cmark's output, changing graphviz/Mermaid to
-/// fenced code blocks, and removing all cache-hydrated content (`<xref>` and
-/// `<fragment>` contents, gather lists, and the classes/attributes hydration
-/// adds), so that none of it is written back to source.
+/// fenced code blocks, and removing all cache-hydrated content (`<fragment>`
+/// contents, gather lists, the classes/attributes hydration adds, and each
+/// `<xref>`'s link, in place of which its optional content is restored), so
+/// that none of it is written back to source.
 #[allow(clippy::too_many_lines)]
-fn dehydrating_walk_node(node: &Rc<Node>) {
+fn dehydrating_walk_node(
+    // The node whose descendants are dehydrated.
+    node: &Rc<Node>,
+    // An error only if an `<xref>`'s saved optional content can't be parsed.
+) -> io::Result<()> {
     let mut index = 0;
     // Avoid a `while` loop, since accessing `node.children` requires a borrow
     // held for the body of the loop.
@@ -2626,11 +3096,25 @@ fn dehydrating_walk_node(node: &Rc<Node>) {
                 node.children.borrow_mut().remove(index);
                 continue;
             }
-            // The contents of these elements are generated by the cache; the
-            // `contenteditable` attribute is added during hydration.
-            if matches!(get_node_tag_name(&child), Some("xref" | "fragment")) {
-                remove_attr(&child, "contenteditable");
-                child.children.borrow_mut().clear();
+            // Hydration adds the `contenteditable` attribute to both of these
+            // elements.
+            match get_node_tag_name(&child) {
+                // A `<fragment>`'s contents are generated by the cache.
+                Some("fragment") => {
+                    remove_attr(&child, "contenteditable");
+                    child.children.borrow_mut().clear();
+                }
+                // Hydration replaced an `<xref>`'s optional content with a link
+                // or an error message, saving that content in `data-content`;
+                // without it, the optional content is empty.
+                // <fragment id="cc-MwcxCRjY8b"></fragment>
+                Some("xref") => {
+                    remove_attr(&child, "contenteditable");
+                    let restored_content = optional_content(&child).unwrap_or_default();
+                    remove_attr(&child, "data-content");
+                    set_element_children(&child, parse_html_fragment(&restored_content)?);
+                }
+                _ => {}
             }
             // Hydration marks gather elements with this class.
             remove_class(&child, "cc-gather");
@@ -2661,13 +3145,13 @@ fn dehydrating_walk_node(node: &Rc<Node>) {
                 // Create `<pre><code class="from language_name">text_child
                 // contents</code></pre>`.
                 let pre = Node::new(NodeData::Element {
-                    name: QualName::new(None, Namespace::from(""), LocalName::from("pre")),
+                    name: QualName::new(None, ns!(html), LocalName::from("pre")),
                     attrs: RefCell::new(vec![]),
                     template_contents: RefCell::new(None),
                     mathml_annotation_xml_integration_point: false,
                 });
                 let code = Node::new(NodeData::Element {
-                    name: QualName::new(None, Namespace::from(""), LocalName::from("code")),
+                    name: QualName::new(None, ns!(html), LocalName::from("code")),
                     attrs: RefCell::new(vec![Attribute {
                         name: QualName::new(None, Namespace::from(""), LocalName::from("class")),
                         value: (*language_name).into(),
@@ -2724,7 +3208,7 @@ fn dehydrating_walk_node(node: &Rc<Node>) {
                 // Replace all `br` instances with a text node containing a
                 // newline, preserving the surrounding `pre`/`code` structure.
                 let new_code = Node::new(NodeData::Element {
-                    name: QualName::new(None, Namespace::from(""), LocalName::from("code")),
+                    name: QualName::new(None, ns!(html), LocalName::from("code")),
                     attrs: RefCell::new(code_attrs.clone()),
                     template_contents: RefCell::new(None),
                     mathml_annotation_xml_integration_point: false,
@@ -2744,7 +3228,7 @@ fn dehydrating_walk_node(node: &Rc<Node>) {
                     }
                 }
                 let new_pre = Node::new(NodeData::Element {
-                    name: QualName::new(None, Namespace::from(""), LocalName::from("pre")),
+                    name: QualName::new(None, ns!(html), LocalName::from("pre")),
                     attrs: RefCell::new(vec![]),
                     template_contents: RefCell::new(None),
                     mathml_annotation_xml_integration_point: false,
@@ -2764,12 +3248,19 @@ fn dehydrating_walk_node(node: &Rc<Node>) {
         };
         // `borrow_mut` is now dropped; safe to recurse. Recurse first so that
         // TinyMCE attributes on descendants (e.g. `data-mce-bogus` on a `<br>`)
-        // are removed before the `<p><br></p>` check below.
-        if let Some(child) = child_to_walk {
-            dehydrating_walk_node(&child);
+        // are removed before the `<p><br></p>` check below. Skip an `<xref>`:
+        // it now holds its optional content as it appeared in the source, which
+        // hydration never touched, so dehydrating it would only empty each
+        // nested `<xref>`, which lacks a `data-content`.
+        // <fragment id="cc-FqIILGgnfo"></fragment>
+        if let Some(child) = child_to_walk
+            && get_node_tag_name(&child) != Some("xref")
+        {
+            dehydrating_walk_node(&child)?;
         }
         index += 1;
     }
+    Ok(())
 }
 
 fn get_node_tag_name(node: &Rc<Node>) -> Option<&str> {

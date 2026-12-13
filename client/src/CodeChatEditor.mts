@@ -1,4 +1,5 @@
-// Copyright (C) 2026 Bryan A. Jones.
+// The CodeChat Editor, a word processor for software developers.<br>Copyright
+// (C) 2024-2026 Bryan A. Jones.
 //
 // This file is part of the CodeChat Editor. The CodeChat Editor is free
 // software: you can redistribute it and/or modify it under the terms of the GNU
@@ -57,6 +58,7 @@ import {
     mathJaxUnTypeset,
     scrollToLine as codemirrorScrollToLine,
     setCodeMirrorPositions,
+    setCodeMirrorReadOnly,
 } from "./CodeMirror-integration.mjs";
 import "./graphviz-webcomponent-setup.mjs";
 // This must be imported *after* the previous setup import, so it's placed here,
@@ -126,6 +128,7 @@ declare global {
                 scrollLine?: number,
             ) => void;
             showToast: (text: string) => void;
+            setReadOnly: (readOnly: boolean) => void;
             allow_navigation: boolean;
         };
         CodeChatEditor_test: unknown;
@@ -162,13 +165,40 @@ export const setIsDirty = (value: boolean = true) => {
 
 export const getIsDirty = () => isDirty;
 
+// True while the IDE holds text which the Server can't translate. The Client
+// still shows the last text which translated, and the Server rejects edits to
+// it, since they would replace the IDE's newer text (see `client_update` in
+// [translation.rs](../../server/src/translation.rs)). So, the Client is
+// read-only until the IDE's text translates.
+let isReadOnly = false;
+
+export const getIsReadOnly = () => isReadOnly;
+
+// Make the Client read-only or editable. The read-only modes of CodeMirror and
+// TinyMCE keep the cursor, so the user can still select, copy, and follow
+// links.
+const setReadOnly = (
+    // True to make the Client read-only.
+    readOnly: boolean,
+) => {
+    isReadOnly = readOnly;
+    setTinymceMode();
+    setCodeMirrorReadOnly(readOnly);
+};
+
+const setTinymceMode = () =>
+    tinymceInstance()?.mode.set(isReadOnly ? "readonly" : "design");
+
 // ### TinyMCE dynamic import
 //
 // TinyMCE is dynamically imported when `init` is called.
 export const init = async (options: RawEditorOptions) => {
     const tinymceConfig = await import("./tinymce-config.mjs");
     tinymce = tinymceConfig.tinymce;
-    return await tinymceConfig.init(options);
+    const editors = await tinymceConfig.init(options);
+    // The Client may have become read-only while TinyMCE loaded.
+    setTinymceMode();
+    return editors;
 };
 // The imported module is stored in this variable.
 export let tinymce: undefined | TinyMCE = undefined;
@@ -263,16 +293,18 @@ const _openLp = async (
     //    changes due to re-translation, not due to updates to IDE content.
     // 2. If this is the full text, discard changes made in the Client since the
     //    last autosave, overwriting them with the provided update.
-    // 3. If this is a diff:
-    //    1. In document-only mode, we have a backup copy of the full text
-    //       before it was modified by the Client. Apply the diff to this,
-    //       overwriting changes made in the Client.
-    //    2. In normal mode, we don't have a backup copy of the full text.
-    //       Report an `OutOfSync` error, which causes the IDE to send the full
-    //       text which will then overwrite changes made in the Client.
+    // 3. If this is a diff, report an `OutOfSync` error, which causes the IDE
+    //    to send the full text which will then overwrite changes made in the
+    //    Client.
     if (getIsDirty() && isReTranslation) {
         consoleLog(`Ignoring re-translation because Client is dirty.`);
         return;
+    }
+    // The Server sends an update which isn't a re-translation only when the
+    // IDE's text translates, ending the read-only state which began when the
+    // Framework received a `CannotTranslateSource` error.
+    if (!isReTranslation) {
+        setReadOnly(false);
     }
 
     try {
@@ -297,7 +329,18 @@ const _openLp = async (
         const source = codechatForWeb["source"];
         const codechatBody = document.getElementById("CodeChat-body");
         assert(codechatBody instanceof HTMLDivElement);
-        if (isDocOnly()) {
+        if (getIsDirty() && "Diff" in source) {
+            // Send an `OutOfSync` response, so that the IDE will send the full
+            // text to overwrite these changes with.
+            webSocketComm().sendResult(
+                // Pick a rarely-used ID, since we're not responding to a
+                // specific message.
+                0,
+                // There's not a version that matters. TODO: replace this with a
+                // more suitable error.
+                { OutOfSync: [0, 0] },
+            );
+        } else if (isDocOnly()) {
             // Per the
             // [docs](https://docs.mathjax.org/en/latest/web/typeset.html#updating-previously-typeset-content),
             // "If you modify the page to remove content that contains typeset
@@ -371,26 +414,13 @@ const _openLp = async (
             await mathJaxTypeset(codechatBody);
             scrollToLine(cursorPosition, scrollLine);
         } else {
-            if (getIsDirty() && "Diff" in source) {
-                // Send an `OutOfSync` response, so that the IDE will send the
-                // full text to overwrite these changes with.
-                webSocketComm().sendResult(
-                    // Pick a rarely-used ID, since we're not responding to a
-                    // specific message.
-                    0,
-                    // There's not a version that matters. TODO: replace this
-                    // with a more suitable error.
-                    { OutOfSync: [0, 0] },
-                );
-            } else {
-                await codeMirrorLoad(
-                    codechatBody,
-                    codechatForWeb,
-                    [],
-                    cursorPosition,
-                    scrollLine,
-                );
-            }
+            await codeMirrorLoad(
+                codechatBody,
+                codechatForWeb,
+                [],
+                cursorPosition,
+                scrollLine,
+            );
         }
     } finally {
         // Use a `finally` block to ensure the cleanup code always runs.
@@ -652,37 +682,78 @@ const onNavigate = (navigateEvent: NavigateEvent) => {
 // specifically those that TinyMCE generates (since they're always set to open
 // in a new tab).
 const onClick = (event: MouseEvent) => {
-    // TinyMCE by default tries to open all links in a new tab. Look for and fix
-    // these.
+    // TinyMCE's link plugin follows a link by clicking a temporary link to the
+    // same URL, appended to the page outside any doc block, which opens in a
+    // new tab. Look for and fix these. Leave alone a link in a doc block, where
+    // a plain click places the cursor whatever the link's target; `Link
+    // navigation` in [implementation.md](../../docs/implementation.md) lists
+    // the gestures which follow such a link.
     if (
+        !event.defaultPrevented &&
         event.target instanceof HTMLAnchorElement &&
-        event.target.target === "_blank"
+        event.target.target === "_blank" &&
+        event.target.closest(".CodeChat-doc-contents") === null &&
+        !isLeftToBrowser(event.target)
     ) {
-        // Get the URL from the link.
-        const url = event.target.href;
+        event.preventDefault();
+        followLink(event.target);
+    }
+};
 
-        // If it's to a CodeChat Editor file, then load it as such.
-        if (event.target.origin === window.location.origin) {
-            // Ignore the "new tab" target, which doesn't make sense when there
-            // is a 1:1 relationship between the active IDE file and the file
-            // being edited in the CodeChat Editor. If two tabs are open, which
-            // is the current file for the IDE?
-            event.preventDefault();
-            saveThenNavigate(new URL(url));
-        } else {
-            // This is navigation to some external link. Let that proceed
-            // without interruption in a pure browser environment. However,
-            // VSCode will block navigation, since it's cross-origin (the root
-            // iframe has no URL, in contrast with the localhost URL of the
-            // CodeChat Editor Server). In this case, ask the Server to open the
-            // requested link.
-            if (window.location.pathname.startsWith("/vsc")) {
-                event.preventDefault();
-                parent.window.CodeChatEditorFramework.webSocketComm.sendMessage(
-                    { OpenUrl: url },
-                );
-            }
-        }
+// VSCode shows the Client through the Server's `/vsc` endpoints; see
+// [vscode.rs](../../server/src/ide/vscode.rs).
+const isVsCode = () => window.location.pathname.startsWith("/vsc");
+
+// Return true if the browser, rather than `followLink`, should follow a click
+// on this link: an external link outside VSCode. The browser then opens the
+// link as the click's modifier keys ask, such as in a background tab on a
+// Ctrl+click.
+export const isLeftToBrowser = (
+    // The clicked link.
+    link: HTMLAnchorElement,
+    // True to leave the click to the browser.
+): boolean => link.origin !== window.location.origin && !isVsCode();
+
+// Follow a link. Every way of following a link in the Client ends here, except
+// a click which `isLeftToBrowser` leaves to the browser, so that links act
+// alike wherever they are; see `Link navigation` in
+// [implementation.md](../../docs/implementation.md).
+export const followLink = (
+    // The link to follow.
+    link: HTMLAnchorElement,
+) => {
+    // TinyMCE keeps the `href` as written in `data-mce-href`.
+    const href =
+        link.getAttribute("data-mce-href") ?? link.getAttribute("href") ?? "";
+    if (href.startsWith("#")) {
+        // TODO: CodeMirror renders only the part of a file near its viewport,
+        // so this misses a target elsewhere in the file. Remove this once the
+        // `_same_file` tests in `server/tests/overall/overall_5.rs` pass
+        // without `ignore`.
+        const id = CSS.escape(href.slice(1));
+        document.querySelector(`[id="${id}"],[name="${id}"]`)?.scrollIntoView();
+    } else if (link.origin === window.location.origin) {
+        // This is a link to a CodeChat Editor file, so load it as such. Ignore
+        // the "new tab" target, which doesn't make sense when there is a 1:1
+        // relationship between the active IDE file and the file being edited
+        // in the CodeChat Editor. If two tabs are open, which is the current
+        // file for the IDE?
+        saveThenNavigate(new URL(link.href));
+    } else if (isVsCode()) {
+        // This is an external link, which VSCode will block, since it's
+        // cross-origin (the root iframe has no URL, in contrast with the
+        // localhost URL of the CodeChat Editor Server). Ask the Server to open
+        // it instead.
+        parent.window.CodeChatEditorFramework.webSocketComm.sendMessage({
+            OpenUrl: link.href,
+        });
+    } else {
+        // This is an external link which the browser won't follow, so open it
+        // here. `isLeftToBrowser` leaves a click on such a link to the browser,
+        // but the browser follows no link in editable content, TinyMCE cancels
+        // a click in non-editable content, and neither Alt+Enter nor a context
+        // menu item is a click on the link.
+        window.open(link.href, "_blank", "noopener,noreferrer");
     }
 };
 
@@ -773,6 +844,7 @@ onDomContentLoaded(async () => {
         sendUpdate,
         scrollToLine,
         showToast,
+        setReadOnly,
         allow_navigation: false,
     };
 });

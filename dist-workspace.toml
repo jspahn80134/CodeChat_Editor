@@ -1,4 +1,5 @@
-# Copyright (C) 2026 Bryan A. Jones.
+# The CodeChat Editor, a word processor for software developers.<br>Copyright
+# (C) 2024-2026 Bryan A. Jones.
 #
 # This file is part of the CodeChat Editor.
 #
@@ -14,7 +15,7 @@
 #
 # You should have received a copy of the GNU General Public License along with
 # the CodeChat Editor. If not, see
-# [http://www.gnu.org/licenses/](http://www.gnu.org/licenses/).
+# [http://www.gnu.org/licenses](http://www.gnu.org/licenses).
 #
 # `dist-workspace.toml` - Configure
 # [cargo-dist](https://opensource.axo.dev/cargo-dist/)
@@ -24,25 +25,16 @@ members = ["cargo:."]
 
 # Config for 'dist'
 [dist]
-# Extra static files to include in each App. Paths are relative to this file.
-include = [
-    "client/static",
-    "server/hashLocations.json",
-    "server/log4rs.yml",
-]
+# Extra static files to include in each App (path relative to this Cargo.toml's dir)
+include = ["client/static", "server/hashLocations.json", "server/log4rs.yml"]
 # The preferred dist version to use in CI (Cargo.toml SemVer syntax)
-cargo-dist-version = "0.32.0"
+cargo-dist-version = "0.34.0"
 # CI backends to support
 ci = "github"
 # The installers to generate for each app
 installers = []
 # Target platforms to build apps for (Rust target-triple syntax)
-targets = [
-    "aarch64-apple-darwin",
-    "x86_64-apple-darwin",
-    "x86_64-unknown-linux-gnu",
-    "x86_64-pc-windows-msvc",
-]
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
 # Skip checking whether the specified configuration files are up to date
 allow-dirty = ["ci"]
 license-files = ["LICENSE.md"]

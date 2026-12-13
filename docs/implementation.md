@@ -1,4 +1,5 @@
-Copyright (C) 2026 Bryan A. Jones.
+The CodeChat Editor, a word processor for software developers.<br>Copyright (C)
+2024-2026 Bryan A. Jones.
 
 This file is part of the CodeChat Editor.
 
@@ -14,12 +15,12 @@ details.
 
 You should have received a copy of the GNU General Public License along with the
 CodeChat Editor. If not, see
-[http://www.gnu.org/licenses/](http://www.gnu.org/licenses/).
+[http://www.gnu.org/licenses](http://www.gnu.org/licenses).
 
-Implementation
-==============
+<h1 id="cc-ATacxUYcqc">Implementation</h1>
 
-### System architecture
+System architecture
+-------------------
 
 ```graphviz
 digraph {
@@ -78,15 +79,13 @@ same capture event shape to the local CodeChat server through the existing
 NAPI-RS bridge. The server hashes raw local file paths, removes any raw path
 fields from event data before local persistence, writes every event to a durable
 `capture-spool` FIFO directory under VS Code's global extension storage, and
-uploads batches to
-`POST /v1/capture/events` using
-`Authorization: Bearer <token>`. CodeChat does not read database credentials
-from disk and does not connect directly to PostgreSQL; the database schema under
-`server/scripts/` documents the server-side table used by CaptureWebService.
-The previous local JSON database-secret configuration path is intentionally
-removed; any database writer role or password must remain server-side in the
-CaptureWebService deployment.
-The service endpoint is read only from the user/application-level
+uploads batches to `POST /v1/capture/events` using `Authorization: Bearer
+<token>`. CodeChat does not read database credentials from disk and does not
+connect directly to PostgreSQL; the database schema under `server/scripts/`
+documents the server-side table used by CaptureWebService. The previous local
+JSON database-secret configuration path is intentionally removed; any database
+writer role or password must remain server-side in the CaptureWebService
+deployment. The service endpoint is read only from the user/application-level
 `CodeChatEditor.Capture.ServiceBaseUrl` setting; workspace values are ignored so
 a repository cannot redirect a stored token. Bearer-token requests require
 HTTPS, with `http://localhost` and `http://127.0.0.1` allowed only for local
@@ -134,8 +133,7 @@ Additional service contract tests submit representative well-formed event
 batches for optional study/debug/build event types through the same public HTTPS
 API.
 
-<a id="an-implementation"></a>Architecture
-------------------------------------------
+<h2 id="an-implementation">Architecture</h2>
 
 Overall, the code is something like this:
 
@@ -159,8 +157,8 @@ files. Therefore, the overall strategy is:
   which implement custom tags which only need local information. For example, a
   GraphViz custom tag renders graphs based on a description of the graph inside
   the tag. Likewise, MathJax interprets anything in matching math delimiters
-  (<span class="math math-inline mceNonEditable">...</span>, for example), then
-  transforms it back to text before saving.
+  (`<span class="math math-inline mceNonEditable">...</span>`, for example),
+  then transforms it back to text before saving.
 * On save, the client sends its text back to the server, which de-transforms
   custom tags which depend on information from other pages. If de-transforms
   disagree with the provided text, then re-load the updated text after the save
@@ -214,10 +212,6 @@ On save:
 * Run pre-parse hooks; mark the file as dirty if any changes are made.
 * Save the file to disk.
 * If dirty, re-load the file.
-
-### Cache data format
-
-Documented elsewhere.
 
 ### IDE/editor integration
 
@@ -284,7 +278,13 @@ The app needs build support because of complexity:
   to the VSCode extension, then a release published for that platform.
 
 So, this project contains Rust code to automate this process -- see the
-[builder](../builder/Cargo.toml).
+[builder](../builder/Cargo.toml). The `bt` script simplifies invoking the
+builder.
+
+<h3
+  data-gather="cc-T6v4Yb2tCo cc-MhYeYCCTxn cc-T3IsnVlz14 cc-ENVtePRoYi cc-ZTqrakWBqI"
+  id="cc-1s8bUScadp"
+><code>bt</code> (build tool) script</h3>
 
 Misc topics
 -----------
@@ -377,12 +377,6 @@ Future work
     `h1::before {` `counter-reset: var(--section-counter-reset);` `content:
     var(--section-counter-content);` `}`
 
-#### Example of non-editable text
-
-<div class="CodeChat-toc mceNonEditable" data-codechat-path="static/css/CodeChatEditor.css" data-codechat-depth="">
-<p>asdf</p>
-</div>
-
 ### Numbering
 
 On a page, the local TOC numbering comes only from heading tags. The CSS (which
@@ -414,8 +408,7 @@ with descriptions of each setting.
 * Tabs vs spaces; newline type
 * Substitutions
 
-<a id="core-developmnt-priorities"></a>Core development priorities
-------------------------------------------------------------------
+## <a id="core-developmnt-priorities"></a>Core development priorities
 
 1. Bug fixes
 2. Book support
@@ -520,12 +513,58 @@ The CodeChat Editor client supports four modes:
   * Usual: the usual CodeMirror + TinyMCE editor
 * View:
   * For a ReadTheDocs / browsing experience: clicking on links navigates to them
-    immediately, instead of bringing up a context menu. Still use CodeMirror for
-    syntax highlighting, collapsing, etc.
+    immediately, instead of placing the cursor in them as Edit mode does. Still
+    use CodeMirror for syntax highlighting, collapsing, etc.
 * <a id="Client-simple-viewer"></a>Simple viewer:
   * For text or binary files that aren't supported by the editor. In project
     mode, this displays the TOC on the left and the file contents in the main
     area; otherwise, it's only the main area. See: \<gather here>.
+
+Link navigation
+---------------
+
+Note: this section is specification; all other sections are documentation.
+
+In Edit mode, a source file has one TinyMCE editor, which the Client moves into
+a doc block when that block gains focus; it stays there until another doc block
+gains focus. Since TinyMCE runs inline, nothing marks which block holds it, so
+links must behave alike in every doc block. In the block holding TinyMCE, a
+click or tap on a link places the cursor (or selects the link's non-editable
+element) without following it, while a Ctrl+click (Cmd+click on macOS) follows
+it. In any other doc block, the browser would follow the link on a plain click
+and open it in a new tab on a Ctrl+click. Instead, the Client makes a plain
+click or tap move TinyMCE into that block, placing the cursor where the click
+landed, or beside the link's non-editable element, since TinyMCE keeps the
+cursor out of non-editable content. A Ctrl+click follows the link, as in the
+block holding TinyMCE. Focusing a link from the keyboard, as the Tab key does,
+likewise moves TinyMCE into its block, placing the cursor at the link's start.
+
+The Client, not TinyMCE's link plugin, follows every link, through `followLink`:
+a link to an id scrolls the element with that id into view, a link to a CodeChat
+Editor file loads through `saveThenNavigate`, and an external link opens through
+the IDE in VSCode or in a new tab in a browser. This covers a Ctrl+click in any
+doc block; Alt+Enter in the block holding TinyMCE, which follows the link
+holding the start of the selection, or else the first link in the selection; and
+the "Open link" item of the context menu for a link in the block holding
+TinyMCE, whether or not the link is editable (see
+<xref ref="cc-srNQxJ2znz"></xref>).
+
+The one exception is a Ctrl+click, in a browser, on an external link in a doc
+block which doesn't hold TinyMCE: the Client leaves that click to the browser,
+which opens the link as the click's modifier keys ask, such as in a background
+tab. The browser follows no link in editable content, and TinyMCE cancels a
+click in non-editable content, so in the block holding TinyMCE, `followLink`
+opens an external link in a new tab itself.
+
+TODO: the "Open link" button of the link plugin's quick link form, which the
+quick toolbar's link button opens, follows a link to an id itself, searching
+only the block holding TinyMCE. Route it through `followLink` once `followLink`
+finds an id anywhere in the current file (see the TODO in `followLink`).
+
+TODO: a right click or long press on a link in a doc block which doesn't hold
+TinyMCE should show TinyMCE's context menu (see
+<xref ref="cc-srNQxJ2znz"></xref>). Remove this once
+`test_open_non_editable_link_py_unfocused` passes without its `ignore`.
 
 Misc
 ----

@@ -1,4 +1,5 @@
-// Copyright (C) 2026 Bryan A. Jones.
+// The CodeChat Editor, a word processor for software developers.<br>Copyright
+// (C) 2024-2026 Bryan A. Jones.
 //
 // This file is part of the CodeChat Editor. The CodeChat Editor is free
 // software: you can redistribute it and/or modify it under the terms of the GNU
@@ -68,11 +69,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     /// Install all dependencies.
-    Install {
-        /// True to install developer-only dependencies.
-        #[arg(short, long, default_value_t = false)]
-        dev: bool,
-    },
+    Install,
     /// Update all dependencies.
     Update,
     /// Run formatters and linters.
@@ -147,7 +144,7 @@ static WORKSPACE_MANIFEST_PATH: &str = "../Cargo.toml";
 // second, explicit pass over it.
 static BUILDER_PATH: &str = "../builder";
 static NAPI_TARGET: &str = "NAPI_TARGET";
-static DIST_VERSION: &str = "0.32.0";
+static DIST_VERSION: &str = "0.34.0";
 
 // Code
 // ----
@@ -381,37 +378,33 @@ fn patch_client_libs() -> io::Result<()> {
     Ok(())
 }
 
-fn run_install(dev: bool) -> io::Result<()> {
-    if dev {
-        run_script("npm", &["install", "-g", "pnpm@latest-11"], ".", true)?;
-    }
+fn run_install(cargo_dist: bool) -> io::Result<()> {
+    run_script("npm", &["install", "-g", "pnpm"], ".", true)?;
     // See [the client manifest](../../client/package.json5) for an explanation
     // of `--no-frozen-lockfile`.
     run_script("pnpm", &["install"], CLIENT_PATH, true)?;
     patch_client_libs()?;
     run_script("pnpm", &["install"], VSCODE_PATH, true)?;
     run_cmd!(
-        info "cargo fetch";
         cargo fetch;
-        info "Builder: cargo fetch";
         cargo fetch --manifest-path=$BUILDER_PATH/Cargo.toml;
     )?;
-    if dev {
-        // Install the cargo binstall binary, taken from the
-        // [docs](https://docs.rs/crate/cargo-binstall/1.15.5).
-        #[cfg(windows)]
-        run_cmd! {
-            pwsh -Command "Set-ExecutionPolicy Unrestricted -Scope Process; iex (iwr 'https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.ps1').Content";
-        }?;
-        #[cfg(not(windows))]
-        // The original command had `'=https'`, but single quotes confused
-        // `cmd_lib` and aren't needed to quote this. Note that `//` in the URL
-        // is a comment in Rust, so it must be
-        // [enclosed in quotes](https://github.com/rust-shell-script/rust_cmd_lib/issues/88).
-        run_cmd! {
-            curl -L --proto =https --tlsv1.2 -sSf "https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh" | bash;
-        }?;
+    // Install the cargo binstall binary, taken from the
+    // [docs](https://docs.rs/crate/cargo-binstall/1.15.5).
+    #[cfg(windows)]
+    run_cmd! {
+        pwsh -Command "Set-ExecutionPolicy Unrestricted -Scope Process; iex (iwr 'https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.ps1').Content";
+    }?;
+    #[cfg(not(windows))]
+    // The original command had `'=https'`, but single quotes confused `cmd_lib`
+    // and aren't needed to quote this. Note that `//` in the URL is a comment
+    // in Rust, so it must be
+    // [enclosed in quotes](https://github.com/rust-shell-script/rust_cmd_lib/issues/88).
+    run_cmd! {
+        curl -L --proto =https --tlsv1.2 -sSf "https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh" | bash;
+    }?;
 
+    if cargo_dist {
         // Installing `cargo-dist` using `cargo binstall` fails intermittently
         // on MacOS. Try another approach.
         #[cfg(target_os = "macos")]
@@ -421,28 +414,16 @@ fn run_install(dev: bool) -> io::Result<()> {
         )?;
         #[cfg(not(target_os = "macos"))]
         run_cmd!(
-            info "cargo binstall cargo-dist";
             cargo binstall cargo-dist@${DIST_VERSION} --no-confirm;
         )?;
-
-        run_cmd!(
-            info "cargo binstall cargo-outdated";
-            cargo binstall cargo-outdated --no-confirm;
-            info "cargo binstall cargo-sort";
-            cargo binstall cargo-sort --no-confirm;
-            info "cargo binstall cargo-audit";
-            cargo binstall cargo-audit --no-confirm;
-            info "cargo binstall cargo-machete";
-            cargo binstall cargo-machete --no-confirm;
-            info "cargo binstall cargo-llvm-cov";
-            cargo binstall cargo-llvm-cov --no-confirm;
-            // Install the required llvm-tools component used by cargo-llvm-cov
-            // without prompting.
-            info "rustup component add llvm-tools-preview";
-            rustup component add llvm-tools-preview;
-        )?;
     }
-    Ok(())
+
+    run_cmd!(
+        cargo binstall cargo-audit cargo-llvm-cov cargo-machete cargo-nextest cargo-outdated cargo-sort --no-confirm;
+        // Install the required llvm-tools component used by cargo-llvm-cov
+        // without prompting.
+        rustup component add llvm-tools-preview;
+    )
 }
 
 fn run_update() -> io::Result<()> {
@@ -450,16 +431,13 @@ fn run_update() -> io::Result<()> {
     patch_client_libs()?;
     run_script("pnpm", &["update"], VSCODE_PATH, true)?;
     run_cmd!(
-        info "cargo update";
         cargo update;
-        info "Builder: cargo update";
         cargo update --manifest-path=$BUILDER_PATH/Cargo.toml;
     )?;
     // Simply display outdated dependencies, but don't consider them an error.
     run_script("pnpm", &["outdated"], CLIENT_PATH, false)?;
     run_script("pnpm", &["outdated"], VSCODE_PATH, false)?;
     run_cmd!(
-        info "cargo outdated";
         cargo outdated --workspace;
     )?;
     // `cargo outdated` 0.19.0 joins a relative `--manifest-path` onto the
@@ -495,21 +473,15 @@ fn run_format_and_lint(check_only: bool) -> io::Result<()> {
     // the workspace root cargo would discover, so from `server/` it checks only
     // `server/Cargo.toml`. Passing `..` aims it at the workspace root instead.
     run_cmd!(
-        info "cargo clippy and fmt";
         cargo clippy --workspace --all-targets --all-features -- $clippy_check_only;
         cargo fmt --all $check;
-        info "Builder: cargo clippy and fmt";
         cargo clippy --all-targets --all-features --manifest-path=$BUILDER_PATH/Cargo.toml -- $clippy_check_only;
         cargo fmt --all $check --manifest-path=$BUILDER_PATH/Cargo.toml;
 
-        info "cargo audit";
         cargo audit --file=../Cargo.lock --ignore $h2_advisory_ignore;
-        info "Builder: cargo audit";
         cargo audit --file=$BUILDER_PATH/Cargo.lock --no-fetch --ignore $h2_advisory_ignore;
 
-        info "cargo sort";
         cargo sort --workspace $check ..;
-        info "Builder: cargo sort";
         cargo sort $check $BUILDER_PATH;
     )?;
     // `cargo machete` recurses into subdirectories on its own, so a single
@@ -523,12 +495,10 @@ fn run_format_and_lint(check_only: bool) -> io::Result<()> {
     // its own arguments.
     if check_only {
         run_cmd!(
-            info "cargo machete";
             cargo-machete --with-metadata --skip-target-dir ..;
         )?;
     } else {
         run_cmd!(
-            info "cargo machete";
             cargo-machete --with-metadata --skip-target-dir --fix ..;
         )?;
     }
@@ -548,7 +518,6 @@ fn run_full() -> io::Result<()> {
     // Verify that compiling for release produces no errors.
     run_cmd!(
         cd ..;
-        info "dist build";
         dist build;
     )?;
     run_test()
@@ -560,10 +529,8 @@ fn run_test() -> io::Result<()> {
     // from, and its feature resolution matches the `cargo run` which started
     // that executable, so nothing here needs to relink the running binary.
     run_cmd!(
-        info "cargo test";
-        cargo test --workspace;
-        info "Builder: cargo test";
-        cargo test --manifest-path=$BUILDER_PATH/Cargo.toml;
+        cargo nextest run --workspace;
+        cargo nextest run --manifest-path=$BUILDER_PATH/Cargo.toml;
     )?;
     Ok(())
 }
@@ -582,9 +549,9 @@ fn run_until_fail() -> io::Result<()> {
         // Clear the screen so only the current iteration's output is visible.
         print!("\x1b[2J\x1b[H");
         println!("--- Iteration {iteration} ---");
-        // `run_cmd!` returns an error if `cargo test` exits non-zero, which
+        // `run_cmd!` returns an error if `cargo nextest` exits non-zero, which
         // breaks out of the loop -- the same behavior as the script.
-        run_cmd!(cargo test --test overall).map_err(|err| {
+        run_cmd!(cargo nextest run --test overall).map_err(|err| {
             io::Error::other(format!("Test failed on iteration {iteration}: {err}"))
         })?;
     }
@@ -595,7 +562,6 @@ fn run_build() -> io::Result<()> {
     // before it began executing, and rebuilding it here would have to relink
     // the running executable.
     run_cmd!(
-        info "cargo build";
         cargo build --workspace;
     )?;
     // Clean out all bundled files before the rebuild.
@@ -615,8 +581,7 @@ fn run_client_build(
 ) -> io::Result<()> {
     // Ensure the JavaScript data structures generated from Rust are up to date.
     run_cmd!(
-        info "cargo test export_bindings";
-        cargo test export_bindings;
+        cargo nextest run export_bindings;
     )?;
 
     let esbuild = PathBuf::from_slash("node_modules/.bin/esbuild");
@@ -724,21 +689,8 @@ fn run_extensions_build(
     let esbuild = PathBuf::from_slash("node_modules/.bin/esbuild");
     let distflag = if dist { "--minify" } else { "--sourcemap" };
 
-    // The NAPI build. `--js` aims the generated loader at
-    // `src/index-generated.js` instead of its default `src/index.js`, which
-    // is a tracked file carrying hand-written load tracing. The generated
-    // loader is therefore unused at run time; it's kept, and ignored by Git,
-    // as the reference to re-derive `src/index.js` from after a NAPI-RS
-    // upgrade changes what NAPI-RS emits.
-    let mut napi_args = vec![
-        "napi",
-        "build",
-        "--platform",
-        "--output-dir",
-        "src",
-        "--js",
-        "index-generated.js",
-    ];
+    // The NAPI build.
+    let mut napi_args = vec!["napi", "build", "--platform", "--output-dir", "src"];
     if dist {
         napi_args.push("--release");
     }
@@ -753,8 +705,7 @@ fn run_extensions_build(
 
     // Ensure the JavaScript data structures generated from Rust are up to date.
     run_cmd!(
-        info "cargo test export_bindings";
-        cargo test export_bindings;
+        cargo nextest run export_bindings;
     )?;
 
     // The main build for the extension.
@@ -805,7 +756,7 @@ fn run_change_version(new_version: &String) -> io::Result<()> {
     )?;
     search_and_replace_file(
         format!("{CLIENT_PATH}/package.json5"),
-        r"(\r?\n    version: ')[\d.]+(?:-[a-z\d]*)?(',\r?\n)",
+        r"(\r?\n   version: ')[\d.]+(?:-[a-z\d]*)?(',\r?\n)",
         &replacement_string,
     )?;
     Ok(())
@@ -814,7 +765,7 @@ fn run_change_version(new_version: &String) -> io::Result<()> {
 fn run_prerelease() -> io::Result<()> {
     // Clean out all bundled files before the rebuild.
     remove_dir_all_if_exists(format!("{CLIENT_PATH}/static/bundled"))?;
-    run_install(true)?;
+    run_install(false)?;
     run_client_build(true, false)
 }
 
@@ -874,8 +825,7 @@ fn run_postrelease(target: &str, tag: &str) -> io::Result<()> {
 
 fn run_coverage() -> io::Result<()> {
     run_cmd!(
-        info "cargo llvm-cov --open";
-        cargo llvm-cov --open;
+        cargo llvm-cov nextest --open;
     )
 }
 
@@ -887,7 +837,7 @@ fn run_coverage() -> io::Result<()> {
 impl Cli {
     fn run(self) -> io::Result<()> {
         match &self.command {
-            Commands::Install { dev } => run_install(*dev),
+            Commands::Install => run_install(true),
             Commands::Update => run_update(),
             Commands::Flint { check } => run_format_and_lint(*check),
             Commands::Full => run_full(),
@@ -920,6 +870,18 @@ fn main() -> io::Result<()> {
     let root_path = canonicalize(root_path).unwrap();
     env::set_current_dir(root_path).unwrap();
 
+    // Replace cmd\_lib's built-in logger, which hides `debug` messages unless
+    // `RUST_LOG` says otherwise, with one which shows them unless `RUST_LOG`
+    // says otherwise. Match its format (see
+    // `cmd_lib::try_init_default_logger`), which omits the timestamp and
+    // target.
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("debug"))
+        .format_timestamp(None)
+        .format_target(false)
+        .init();
+
+    // Echo all commands as they're run, to make failures easy to debug.
+    cmd_lib::set_debug(true);
     let cli = Cli::parse();
     cli.run()?;
 

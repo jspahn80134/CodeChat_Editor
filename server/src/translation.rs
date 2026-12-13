@@ -1,4 +1,5 @@
-// Copyright (C) 2026 Bryan A. Jones.
+// The CodeChat Editor, a word processor for software developers.<br>Copyright
+// (C) 2024-2026 Bryan A. Jones.
 //
 // This file is part of the CodeChat Editor. The CodeChat Editor is free
 // software: you can redistribute it and/or modify it under the terms of the GNU
@@ -12,196 +13,12 @@
 //
 // You should have received a copy of the GNU General Public License along with
 // the CodeChat Editor. If not, see
-// [http://www.gnu.org/licenses](http://www.gnu.org/licenses).
-//! `translation.rs` -- translate messages between the IDE and the Client
-//! =====================================================================
+// [https://www.gnu.org/licenses](https://www.gnu.org/licenses).
+//! <h1 id="cc-54Fu37JlfD">
+//!   <code>translation.rs</code> -- translate messages between the IDE and the Client
+//! </h1>
 //!
-//! The IDE extension client (IDE for short) and the CodeChat Editor Client (or
-//! Editor for short) exchange messages with each other, mediated by the
-//! CodeChat Server. The Server forwards messages from one client to the other,
-//! translating as necessary (for example, between source code and the Editor
-//! format). This module implements the protocol for this forwarding and
-//! translation logic; the actuation translation algorithms are implemented in
-//! the processing module.
-//!
-//! Overview
-//! --------
-//!
-//! ### Architecture
-//!
-//! It uses a set of queues to decouple websocket protocol activity from the
-//! core processing needed to translate source code between a CodeChat Editor
-//! Client and an IDE client. The following diagram illustrates this approach:
-//!
-//! ```graphviz
-//! digraph {
-//! ccc -> client_task [ label = "websocket" dir = "both" ]
-//! ccc -> http_task [ label = "HTTP\nrequest/response" dir = "both"]
-//! client_task -> from_client
-//! http_task -> http_to_client
-//! http_to_client -> processing
-//! processing -> http_from_client
-//! http_from_client -> http_task
-//! from_client -> processing
-//! processing -> to_client
-//! to_client -> client_task
-//! ide -> ide_task [ dir = "both" ]
-//! ide_task -> from_ide
-//! from_ide -> processing
-//! processing -> to_ide
-//! to_ide -> ide_task
-//! { rank = same; client_task; http_task }
-//! { rank = same; to_client; from_client; http_from_client; http_to_client }
-//! { rank = same; to_ide; from_ide }
-//! { rank = max; ide }
-//! ccc [ label = "CodeChat Editor\nClient"]
-//! client_task [ label = "Client websocket\ntask"]
-//! http_task [ label = "HTTP endpoint"]
-//! from_client [ label = "queue from client" shape="rectangle"]
-//! processing [ label = "Processing task" ]
-//! to_client [ label = "queue to client" shape="rectangle"]
-//! http_to_client [ label = "http queue to client" shape = "rectangle"]
-//! http_from_client [ label = "oneshot from client" shape = "box"]
-//! ide [ label = "CodeChat Editor\nIDE plugin"]
-//! ide_task [ label = "IDE task" ]
-//! from_ide [ label = "queue from IDE" shape="rectangle" ]
-//! to_ide [ label = "queue to IDE" shape="rectangle" ]
-//! }
-//! ```
-//!
-//! The queues use multiple-sender, single receiver (mpsc) types. The exception
-//! to this pattern is the HTTP endpoint. This endpoint is invoked with each
-//! HTTP request, rather than operating as a single, long-running task. It sends
-//! the request to the processing task using an mpsc queue; this request
-//! includes a one-shot channel which enables the request to return a response
-//! to this specific request instance. The endpoint then returns the provided
-//! response.
-//!
-//! ### Protocol
-//!
-//! The following diagrams formally define the forwarding and translation
-//! protocol which this module implements.
-//!
-//! * The startup phase loads the Client framework into a browser:
-//!
-//!   ```mermaid
-//!   sequenceDiagram
-//!   participant IDE
-//!   participant Server
-//!   participant Client
-//!   note over IDE, Client: Startup
-//!   IDE ->> Server: Opened(IdeType)
-//!   Server ->> IDE: Result(String: OK)
-//!   Server ->> IDE: ClientHtml(String: HTML or URL)
-//!   IDE ->> Server: Result(String: OK)
-//!   note over IDE, Client: Open browser (Client framework HTML or URL)
-//!   loop
-//!     Client -> Server: HTTP request(/static URL)
-//!     Server -> Client: HTTP response(/static data)
-//!   end
-//!   ```
-//!
-//! * If the current file in the IDE changes (including the initial startup,
-//!   when the change is from no file to the current file), or a link is
-//!   followed in the Client's iframe:
-//!
-//!   ```mermaid
-//!   sequenceDiagram
-//!   participant IDE
-//!   participant Server
-//!   participant Client
-//!   alt IDE loads file
-//!     IDE ->> Client: CurrentFile(String: Path of main.py)
-//!     opt If Client document is dirty
-//!         Client ->> IDE: Update(String: contents of main.py)
-//!         IDE ->> Client: Response(OK)
-//!     end
-//!     Client ->> IDE: Response(OK)
-//!   else Client loads file
-//!     Client ->> IDE: CurrentFile(String: URL of main.py)
-//!     IDE ->> Client: Response(OK)
-//!   end
-//!   Client ->> Server: HTTP request(URL of main.py)
-//!   Server ->> IDE: LoadFile(String: path to main.py)
-//!   IDE ->> Server: Response(LoadFile(String: file contents of main.py))
-//!   alt main.py is editable
-//!     Server ->> Client: HTTP response(contents of Client)
-//!     Server ->> Client: Update(String: contents of main.py)
-//!     Client ->> Server: Response(OK)
-//!     loop
-//!         Client ->> Server: HTTP request(URL of supporting file in main.py)
-//!         Server ->> IDE: LoadFile(String: path of supporting file)
-//!         alt Supporting file in IDE
-//!             IDE ->> Server: Response(LoadFile(contents of supporting file)
-//!             Server ->> Client: HTTP response(contents of supporting file)
-//!         else Supporting file not in IDE
-//!             IDE ->> Server: Response(LoadFile(None))
-//!             Server ->> Client: HTTP response(contents of supporting file from /// filesystem)
-//!         end
-//!     end
-//!   else main.py not editable and not a project
-//!     Server ->> Client: HTTP response(contents of main.py)
-//!   else main.py not editable and is a project
-//!     Server ->> Client: HTTP response(contents of Client Simple Viewer)
-//!     Client ->> Server: HTTP request (URL?raw of main.py)
-//!     Server ->> Client: HTTP response(contents of main.py)
-//!   end
-//!   ```
-//!
-//! * If the current file's contents in the IDE are edited:
-//!
-//!   ```mermaid
-//!   sequenceDiagram
-//!   participant IDE
-//!   participant Server
-//!   participant Client
-//!   IDE ->> Server: Update(String: new text contents)
-//!   alt Main file is editable
-//!     Server ->> Client: Update(String: new Client contents)
-//!   else Main file is not editable
-//!     Server ->> Client: Update(String: new text contents)
-//!   end
-//!   Client ->> IDE: Response(String: OK)
-//!   ```
-//!
-//! * If the current file's contents in the Client are edited, the Client sends
-//!   the IDE an `Update` with the revised contents.
-//!
-//! * When the PC goes to sleep then wakes up, the IDE client and the Editor
-//!   client both reconnect to the websocket URL containing their assigned ID.
-//!
-//! * If the Editor client or the IDE client are closed, they close their
-//!   websocket, which sends a `Close` message to the other websocket, causes it
-//!   to also close and ending the session.
-//!
-//! * If the server is stopped (or crashes), both clients shut down after
-//!   several reconnect retries.
-//!
-//! ### Editor-overlay filesystem
-//!
-//! When the Client displays a file provided by the IDE, that file may not exist
-//! in the filesystem (a newly-created document), the IDE's content may be newer
-//! than the filesystem content (an unsaved file), or the file may exist only in
-//! the filesystem (for examples, images referenced by a file). The Client loads
-//! files by sending HTTP requests to the Server with a URL which includes the
-//! path to the desired file. Therefore, the Server must first ask the IDE if it
-//! has the requested file; if so, it must deliver the IDE's file contents; if
-//! not, it must load thee requested file from the filesystem. This process --
-//! fetching from the IDE if possible, then falling back to the filesystem --
-//! defines the editor-overlay filesystem.
-//!
-//! #### Message IDs
-//!
-//! The message system connects the IDE, Server, and Client; all three can serve
-//! as the source or destination for a message. Any message sent should produce
-//! a Response message in return. Therefore, we need globally unique IDs for
-//! each message. To achieve this, the Server uses IDs that are multiples of 3
-//! (0, 3, 6, ...), the Client multiples of 3 + 1 (1, 4, 7, ...) and the IDE
-//! multiples of 3 + 2 (2, 5, 8, ...). A double-precision floating point number
-//! (the standard
-//! [numeric type](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Data_structures#number_type)
-//! in JavaScript) has a 53-bit mantissa, meaning IDs won't wrap around for a
-//! very long time.
+//! See <xref ref="cc-NA_6trJrnu"></xref>.
 // Imports
 // -------
 //
@@ -210,6 +27,7 @@ use std::{
     collections::HashMap,
     ffi::OsStr,
     fmt::Debug,
+    iter,
     path::{Path, PathBuf},
     rc::Rc,
     sync::LazyLock,
@@ -223,7 +41,7 @@ use regex::Regex;
 use tokio::{
     fs::File,
     select,
-    sync::mpsc::{self, Receiver, Sender},
+    sync::mpsc::{self, Receiver, Sender, UnboundedReceiver, UnboundedSender},
 };
 
 // ### Local
@@ -233,17 +51,23 @@ use crate::{
     processing::{
         CodeChatForWeb, CodeMirror, CodeMirrorDiff, CodeMirrorDiffable, CodeMirrorDocBlock,
         CodeMirrorDocBlockVec, SourceFileMetadata, TranslationResultsString, UNICODE_CURSOR_MARKER,
-        byte_index_of, cache::CacheMap, codechat_for_web_to_source, diff_code_mirror_doc_blocks,
-        diff_str, doc_block_html_to_markdown, minify, remove_tinymce_data,
+        byte_index_of,
+        cache::{
+            CacheMap, CacheNotification, ConnectionRegistration, cache_map_capacity,
+            set_cache_map_capacity,
+        },
+        codechat_for_web_to_source, diff_code_mirror_doc_blocks, diff_str,
+        doc_block_html_to_markdown, find_path_to_toc, minify, project_cache, remove_tinymce_data,
         source_to_codechat_for_web_string, transform_html,
     },
     queue_send, queue_send_func,
     webserver::{
         CursorPosition, EditorMessage, EditorMessageContents, INITIAL_MESSAGE_ID,
         MESSAGE_ID_INCREMENT, ProcessingTaskHttpRequest, ProcessingTaskHttpRequestFlags,
-        ResultErrTypes, ResultOkTypes, SimpleHttpResponse, SimpleHttpResponseError,
-        UpdateMessageContents, WebAppState, WebsocketQueues, file_to_response, log_capture_event,
-        path_to_url, send_response, try_canonicalize, try_read_as_text, url_to_path,
+        ResultErrTypes, ResultOkTypes, ServedContents, SimpleHttpResponse, SimpleHttpResponseError,
+        UpdateMessageContents, WebAppState, WebsocketQueues, canonicalize, file_to_response,
+        log_capture_event, path_to_url, send_response, try_canonicalize, try_read_as_text,
+        url_to_path,
     },
 };
 
@@ -389,11 +213,34 @@ pub fn create_translation_queues(
     })
 }
 
+/// The project TOC which the Client's sidebar shows, retained so that the
+/// sidebar can be updated when the TOC's rendering is outdated.
+struct SidebarToc {
+    /// The TOC's path, as requested by the sidebar.
+    path: PathBuf,
+    /// The TOC's text, from the IDE if it has the TOC open, otherwise from
+    /// disk.
+    source: String,
+    /// The HTML the sidebar shows, rendered from `source`.
+    html: String,
+}
+
+/// The purpose of a `LoadFile` request sent to the IDE, which determines how
+/// its response is handled.
+enum LoadFileRequest {
+    /// Serve the file to the Client, which requested it over HTTP.
+    Http(ProcessingTaskHttpRequest),
+    /// Re-load the TOC at this path, which the sidebar shows, after the cache
+    /// reported that the TOC changed; see `reload_sidebar_toc`.
+    SidebarToc(PathBuf),
+}
+
 /// This holds the state used by the main loop of the translation task; this
 /// allows factoring out lengthy contents in the loop into subfunctions.
 struct TranslationTask {
     // These parameters are passed to us.
     app_state: WebAppState,
+    connection_id: String,
     connection_id_raw: String,
     prefix: &'static [&'static str],
     allow_source_diffs: bool,
@@ -405,10 +252,20 @@ struct TranslationTask {
     cache: CacheMap,
 
     // These parameters are internal state.
-    /// The file currently loaded in the Client.
+    /// The file currently loaded in the Client; change it only through
+    /// `set_current_file`.
     current_file: PathBuf,
+    /// Lists this connection with the cache of the project containing
+    /// `current_file`, if any.
+    cache_registration: Option<ConnectionRegistration>,
+    /// The channel on which that cache notifies this connection.
+    cache_notify_tx: UnboundedSender<CacheNotification>,
+    cache_notify_rx: UnboundedReceiver<CacheNotification>,
+    /// The TOC which the sidebar of the current file's page shows; `None` until
+    /// the sidebar loads it, or if the page has no sidebar.
+    sidebar_toc: Option<SidebarToc>,
     /// A map of `LoadFile` requests sent to the IDE, awaiting its response.
-    load_file_requests: HashMap<u64, ProcessingTaskHttpRequest>,
+    load_file_requests: HashMap<u64, LoadFileRequest>,
     /// The id for messages created by the server. Leave space for a server
     /// message during the init phase.
     id: f64,
@@ -443,10 +300,30 @@ struct TranslationTask {
     /// Has the full (non-diff) version of the current file been sent? Don't
     /// send diffs until this is sent.
     sent_full: bool,
+    /// The error from translating the IDE's latest text, if that failed. Until
+    /// the IDE sends text which translates, the Client keeps showing the last
+    /// text which did, read-only; see `client_update`.
+    ide_translation_error: Option<String>,
     /// Most recent capture metadata supplied by the IDE. Server-generated
     /// capture events reuse this so translated write events retain the same
     /// participant/session identity as the extension events.
     capture_context: CaptureContext,
+}
+
+/// Resize the map of project caches to suit the number of connections, each of
+/// which has a translation task listed in `processing_task_queue_tx`; see
+/// `cache_map_capacity`.
+fn resize_cache_map(
+    // The state holding the map and the list of translation tasks.
+    app_state: &WebAppState,
+) {
+    // Hold the list's lock while resizing, so that connections which start or
+    // stop at the same time can't apply their counts out of order.
+    let processing_task_queue_tx = app_state.processing_task_queue_tx.lock().unwrap();
+    set_cache_map_capacity(
+        &mut app_state.cache.lock().unwrap(),
+        cache_map_capacity(processing_task_queue_tx.len()),
+    );
 }
 
 /// This is the processing task for the Visual Studio Code IDE. It handles all
@@ -476,10 +353,13 @@ pub async fn translation_task(
             .lock()
             .unwrap()
             .insert(connection_id.clone(), from_http_tx);
+        resize_cache_map(&app_state);
 
+        let (cache_notify_tx, cache_notify_rx) = mpsc::unbounded_channel();
         let mut continue_loop = true;
         let mut tt = TranslationTask {
             app_state: app_state.clone(),
+            connection_id: connection_id.clone(),
             connection_id_raw,
             prefix,
             allow_source_diffs,
@@ -490,6 +370,10 @@ pub async fn translation_task(
             from_http_rx,
             cache: app_state.cache.clone(),
             current_file: PathBuf::new(),
+            cache_registration: None,
+            cache_notify_tx,
+            cache_notify_rx,
+            sidebar_toc: None,
             load_file_requests: HashMap::new(),
             id: INITIAL_MESSAGE_ID + MESSAGE_ID_INCREMENT,
             source_code: String::new(),
@@ -504,6 +388,7 @@ pub async fn translation_task(
             version: 0.0,
             // Don't send diffs until this is sent.
             sent_full: false,
+            ide_translation_error: None,
             capture_context: CaptureContext::default(),
         };
         while continue_loop {
@@ -516,7 +401,8 @@ pub async fn translation_task(
                         EditorMessageContents::Opened(_) |
                         EditorMessageContents::OpenUrl(_) |
                         EditorMessageContents::LoadFile(..) |
-                        EditorMessageContents::ClientHtml(_) => {
+                        EditorMessageContents::ClientHtml(_) |
+                        EditorMessageContents::UpdateToc(_) => {
                             let err = ResultErrTypes::IdeIllegalMessage;
                             error!("{err:?}");
                             send_response(&tt.to_ide_tx, ide_message.id, Err(err)).await;
@@ -557,14 +443,7 @@ pub async fn translation_task(
                                             path_to_url(&tt.prefix_str, Some(&tt.connection_id_raw), &clean_file_path), Some(true)
                                         )
                                     }));
-                                    // Store the canonicalized path, not the
-                                    // path the IDE sent: the comparisons
-                                    // against `current_file` below assume every
-                                    // path has one spelling.
-                                    tt.current_file = clean_file_path;
-                                    // Since this is a new file, mark it as
-                                    // unsent in full.
-                                    tt.sent_full = false;
+                                    tt.set_current_file(clean_file_path);
                                 }
                                 Err(err) => {
                                     error!("{err:?}");
@@ -594,7 +473,7 @@ pub async fn translation_task(
                     }));
                     // Store the ID and request, which are needed to send a
                     // response when the `LoadFile` result is received.
-                    tt.load_file_requests.insert(tt.id.to_bits(), http_request);
+                    tt.load_file_requests.insert(tt.id.to_bits(), LoadFileRequest::Http(http_request));
                     tt.id += MESSAGE_ID_INCREMENT;
                 }
 
@@ -606,7 +485,8 @@ pub async fn translation_task(
                         EditorMessageContents::Opened(_) |
                         EditorMessageContents::LoadFile(..) |
                         EditorMessageContents::RequestClose |
-                        EditorMessageContents::ClientHtml(_) => {
+                        EditorMessageContents::ClientHtml(_) |
+                        EditorMessageContents::UpdateToc(_) => {
                             let err = ResultErrTypes::ClientIllegalMessage;
                             error!("{err:?}");
                             send_response(&tt.to_client_tx, client_message.id, Err(err)).await;
@@ -680,10 +560,7 @@ pub async fn translation_task(
                                                 id: client_message.id,
                                                 message: EditorMessageContents::CurrentFile(file_path_string.to_string(), Some(is_text))
                                             }));
-                                            tt.current_file = file_path;
-                                            // Since this is a new file, the full text
-                                            // hasn't been sent yet.
-                                            tt.sent_full = false;
+                                            tt.set_current_file(file_path);
                                             Ok(())
                                         }
                                     }
@@ -696,6 +573,10 @@ pub async fn translation_task(
                         }
                     }
                 },
+
+                // Handle notifications from the cache of the current file's
+                // project.
+                Some(cache_notification) = tt.cache_notify_rx.recv() => continue_loop = tt.cache_notified(cache_notification).await,
 
                 else => break
             }
@@ -712,6 +593,7 @@ pub async fn translation_task(
     {
         error!("Unable to remove connection ID {connection_id} from processing task queue.");
     }
+    resize_cache_map(&app_state);
     if app_state
         .client_queues
         .lock()
@@ -889,10 +771,11 @@ impl TranslationTask {
             queue_send_func!(self.to_client_tx.send(ide_message));
             return true;
         }
-        // Ensure there's an HTTP request for this `LoadFile` result.
-        let Some(http_request) = self.load_file_requests.remove(&ide_message.id.to_bits()) else {
+        // Ensure there's a request for this `LoadFile` result.
+        let Some(load_file_request) = self.load_file_requests.remove(&ide_message.id.to_bits())
+        else {
             error!(
-                "Error: no HTTP request found for LoadFile result ID {}.",
+                "Error: no request found for LoadFile result ID {}.",
                 ide_message.id
             );
             return true;
@@ -915,12 +798,23 @@ impl TranslationTask {
                 ResultOkTypes::LoadFile(file_contents) => file_contents,
             },
         };
+        let http_request = match load_file_request {
+            LoadFileRequest::Http(http_request) => http_request,
+            LoadFileRequest::SidebarToc(toc_path) => {
+                return self
+                    .reload_sidebar_toc(
+                        toc_path,
+                        file_contents_option.map(|(file_contents, _version)| file_contents),
+                    )
+                    .await;
+            }
+        };
 
         // Process the file contents. Since VSCode doesn't have a PDF viewer,
-        // determine if this is a PDF file. (TODO: look at the magic number also
-        // -- "%PDF").
+        // determine if this is a PDF file. (TODO: look at the magic number
+        // also -- "%PDF").
         let use_pdf_js = http_request.file_path.extension() == Some(OsStr::new("pdf"));
-        let ((simple_http_response, option_update), file_contents) = match file_contents_option {
+        let ((simple_http_response, served_contents), file_contents) = match file_contents_option {
             Some((file_contents, new_version)) => {
                 // Only pay attention to the version if this is an editable
                 // Client file.
@@ -929,9 +823,6 @@ impl TranslationTask {
                 {
                     self.version = new_version;
                 }
-                // The IDE just sent the full contents; we're sending full
-                // contents to the Client.
-                self.sent_full = true;
                 (
                     file_to_response(
                         &http_request,
@@ -978,25 +869,55 @@ impl TranslationTask {
                 }
             }
         };
-        if let Some(update) = option_update {
-            let Some(ref tmp) = update.contents else {
-                panic!("Contents must always be provided.");
-            };
-            let CodeMirrorDiffable::Plain(ref plain) = tmp.source else {
-                panic!("Diff not supported.");
-            };
-            self.source_code = file_contents;
-            self.eol = find_eol_type(&self.source_code);
-            // We must clone here, since the original is placed in the TX queue.
-            self.code_mirror_doc.clone_from(&plain.doc);
-            self.code_mirror_doc_blocks = Some(plain.doc_blocks.clone());
+        match served_contents {
+            Some(ServedContents::Client(update)) => {
+                let Some(ref tmp) = update.contents else {
+                    panic!("Contents must always be provided.");
+                };
+                let CodeMirrorDiffable::Plain(ref plain) = tmp.source else {
+                    panic!("Diff not supported.");
+                };
+                self.source_code = file_contents;
+                self.eol = find_eol_type(&self.source_code);
+                // We must clone here, since the original is placed in the TX
+                // queue.
+                self.code_mirror_doc.clone_from(&plain.doc);
+                self.code_mirror_doc_blocks = Some(plain.doc_blocks.clone());
 
-            debug!("Sending Update from LoadFile to Client, id = {}.", self.id);
-            queue_send_func!(self.to_client_tx.send(EditorMessage {
-                id: self.id,
-                message: EditorMessageContents::Update(update)
-            }));
-            self.id += MESSAGE_ID_INCREMENT;
+                debug!("Sending Update from LoadFile to Client, id = {}.", self.id);
+                queue_send_func!(self.to_client_tx.send(EditorMessage {
+                    id: self.id,
+                    message: EditorMessageContents::Update(update)
+                }));
+                self.id += MESSAGE_ID_INCREMENT;
+                // The Client now has the current file's full contents. Set this
+                // only here: results of other `LoadFile` requests, such as the
+                // TOC's, may arrive before the current file's and must not
+                // enable diffs against the previous file's contents. If these
+                // contents came from disk because the IDE lacks the file, diffs
+                // to the IDE are still safe: VSCode rejects any update to a
+                // document it doesn't have open, and the standalone file
+                // watcher, which never has the file, receives no diffs (see
+                // `allow_source_diffs`).
+                self.sent_full = true;
+                self.ide_translation_error = None;
+            }
+            // Record the TOC which the sidebar now shows, unless it's the TOC
+            // of another project -- requested by the sidebar of a page which
+            // the Client has since left.
+            Some(ServedContents::Toc(html))
+                if http_request
+                    .file_path
+                    .parent()
+                    .is_some_and(|project_root| self.current_file.starts_with(project_root)) =>
+            {
+                self.sidebar_toc = Some(SidebarToc {
+                    path: http_request.file_path.clone(),
+                    source: file_contents,
+                    html,
+                });
+            }
+            Some(ServedContents::Toc(_)) | None => {}
         }
         debug!("Sending HTTP response.");
         if let Err(err) = http_request.response_queue.send(simple_http_response) {
@@ -1048,10 +969,50 @@ impl TranslationTask {
                                     false,
                                     &self.cache,
                                 ) {
+                                    // This is often transient, such as a tag
+                                    // which the user is still typing. Leave
+                                    // this struct's copy of the source alone,
+                                    // so that the next update which translates
+                                    // diffs against what the Client still has.
+                                    //
+                                    // Report this only to the Client, whose
+                                    // text is now out of date, and which shows
+                                    // any error result as a toast. On this
+                                    // error, the Client also becomes read-only
+                                    // until it receives an update which isn't a
+                                    // re-translation (see `case "Result"` in
+                                    // `CodeChatEditorFramework.mts`). Report it
+                                    // only when it first appears, since the IDE
+                                    // sends an update on each pause in typing,
+                                    // and these toasts would otherwise pile up.
+                                    // The IDE must still receive a result; it
+                                    // reports an unanswered message as a
+                                    // timeout error, which VSCode shows in
+                                    // place of the Client.
                                     Err(err) => {
-                                        Err(ResultErrTypes::CannotTranslateSource(err.to_string()))
+                                        let err = err.to_string();
+                                        if self.ide_translation_error.as_ref() != Some(&err) {
+                                            let client_err =
+                                                ResultErrTypes::CannotTranslateSource(err.clone());
+                                            error!("{client_err:?}");
+                                            send_response(
+                                                &self.to_client_tx,
+                                                ide_message.id,
+                                                Err(client_err),
+                                            )
+                                            .await;
+                                        }
+                                        self.ide_translation_error = Some(err);
+                                        send_response(
+                                            &self.to_ide_tx,
+                                            ide_message.id,
+                                            Ok(ResultOkTypes::Void),
+                                        )
+                                        .await;
+                                        Ok(ResultOkTypes::Void)
                                     }
                                     Ok((translation_results_string, _path_to_toc)) => {
+                                        self.ide_translation_error = None;
                                         match translation_results_string {
                                             TranslationResultsString::CodeChat(ccfw) => {
                                                 // Send the new translated contents.
@@ -1109,6 +1070,9 @@ impl TranslationTask {
                                                 // Update to the version of the file just
                                                 // sent.
                                                 self.version = contents.version;
+                                                if !self.refresh_sidebar_if_toc_edited().await {
+                                                    return false;
+                                                }
                                                 Ok(ResultOkTypes::Void)
                                             }
                                             // TODO
@@ -1162,8 +1126,9 @@ impl TranslationTask {
                 }
             }
         };
-        // If there's an error, then report it; otherwise, the message is passed
-        // to the Client, which will provide the result.
+        // If there's an error, then report it; otherwise, the result was
+        // already sent, or the message was passed to the Client, which will
+        // provide the result.
         if let Err(err) = &result {
             error!("{err:?}");
             send_response(&self.to_ide_tx, ide_message.id, result).await;
@@ -1209,11 +1174,103 @@ impl TranslationTask {
         }
     }
 
+    /// Determine if a re-translation of the current file differs from the
+    /// Client's contents, `self.code_mirror_doc` /
+    /// `self.code_mirror_doc_blocks`. Note that strict HTML comparison fails,
+    /// since TinyMCE modifies whitespace and some characters; for example, `👨‍👦`
+    /// becomes `👨&zwj;👦` after processing by TinyMCE. Therefore, HTML
+    /// processed by TinyMCE needs to be normalized before it can be compared.
+    ///
+    /// 1. Document-only: HTML is stored in `.doc`; ignore `.doc_blocks`.
+    /// 2. Normal mode: HTML is stored in `.doc_blocks`; perform a binary
+    ///    compare of `.doc`, then an HTML comparison of `.doc_blocks`.
+    ///
+    /// It looks like comparing HTML is risky, since TinyMCE (or something)
+    /// store emojis differently. Perhaps we need to compare Markdown instead of
+    /// HTML? Or HTML after processing? The second seems easier.
+    fn re_translation_differs(
+        &self,
+        // The current file's metadata.
+        metadata: &SourceFileMetadata,
+        // The re-translation.
+        code_mirror_translated: &CodeMirror,
+    ) -> bool {
+        if metadata.mode == MARKDOWN_MODE {
+            !compare_html(&code_mirror_translated.doc, &self.code_mirror_doc)
+        } else {
+            code_mirror_translated.doc != self.code_mirror_doc
+                || !doc_blocks_compare(
+                    &code_mirror_translated.doc_blocks,
+                    self.code_mirror_doc_blocks.as_ref().unwrap(),
+                )
+        }
+    }
+
+    /// Send the Client a re-translation of the current file as a diff against
+    /// its contents, then record the result as the Client's contents. The
+    /// Client ignores a re-translation while its own edits are unsent (see
+    /// `setContent` in `CodeChatEditor.mts`) or in flight (see the `Update`
+    /// handler in `CodeChatEditorFramework.mts`); `client_update` re-translates
+    /// those edits once they arrive.
+    async fn send_re_translation(
+        &mut self,
+        // The current file's path, spelled as in earlier updates to the Client,
+        // which ignores an update for any other path.
+        file_path: String,
+        // The current file's metadata.
+        metadata: SourceFileMetadata,
+        // The version of the Client's contents which the diff applies to.
+        before_version: f64,
+        // The version of the Client's contents after applying the diff.
+        version: f64,
+        // The re-translation.
+        code_mirror_translated: CodeMirror,
+        // False if the Client's queue is closed.
+    ) -> bool {
+        let client_contents =
+            self.diff_code_mirror(metadata, before_version, version, &code_mirror_translated);
+        debug!(
+            "Sending re-translation update id = {} back to the Client.",
+            self.id
+        );
+        queue_send_func!(self.to_client_tx.send(EditorMessage {
+            id: self.id,
+            message: EditorMessageContents::Update(UpdateMessageContents {
+                file_path,
+                // Don't change the current position, since the Client editing
+                // position should be left undisturbed.
+                cursor_position: None,
+                scroll_position: None,
+                is_re_translation: true,
+                contents: Some(client_contents),
+            })
+        }));
+        self.id += MESSAGE_ID_INCREMENT;
+        self.code_mirror_doc = code_mirror_translated.doc;
+        self.code_mirror_doc_blocks = Some(code_mirror_translated.doc_blocks);
+        true
+    }
+
     #[allow(clippy::too_many_lines)]
     async fn client_update(&mut self, client_message: EditorMessage) -> bool {
         let EditorMessageContents::Update(update_message_contents) = client_message.message else {
             panic!("Expected update message.");
         };
+        // The Client's text is older than the IDE's when the IDE's can't be
+        // translated. Forwarding this edit would replace the IDE's newer text
+        // with the Client's, so reject the edit instead. The Client becomes
+        // read-only once it learns of the error, so this rejects only an edit
+        // it sent before then. The Client then holds text this struct doesn't,
+        // so it needs the full text next.
+        if update_message_contents.contents.is_some()
+            && let Some(err) = &self.ide_translation_error
+        {
+            let err = ResultErrTypes::IgnoredClientEdit(err.clone());
+            error!("{err:?}");
+            self.sent_full = false;
+            send_response(&self.to_client_tx, client_message.id, Err(err)).await;
+            return true;
+        }
         debug!("Forwarding translation of it to the IDE.");
         match try_canonicalize(&update_message_contents.file_path) {
             Err(err) => {
@@ -1251,7 +1308,12 @@ impl TranslationTask {
                             let mut cfw_version = cfw.version;
 
                             // Translate back to the Client to see if there are
-                            // any changes after this conversion.
+                            // any changes after this conversion, such as line
+                            // wrapping in doc blocks which changes line
+                            // numbering, creation of a new doc block from
+                            // previous code block text, insertion of math, or
+                            // updates from future document intelligence such as
+                            // renamed headings.
                             if let Ok(ccfws) = source_to_codechat_for_web_string(
                                 &new_source_code,
                                 &clean_file_path,
@@ -1262,88 +1324,29 @@ impl TranslationTask {
                                 && let CodeMirrorDiffable::Plain(code_mirror_translated) =
                                     ccfw.source
                                 && self.sent_full
+                                && self
+                                    .re_translation_differs(&cfw.metadata, &code_mirror_translated)
                             {
-                                // Determine if the re-translation includes
-                                // changes (such as line wrapping in doc blocks
-                                // which changes line numbering, creation of a
-                                // new doc block from previous code block text,
-                                // insertion of math, or updates from future
-                                // document intelligence such as renamed
-                                // headings, etc.). Note that strict HTML
-                                // comparison fails, since TinyMCE modifies
-                                // whitespace and some characters; for example,
-                                // `👨‍👦` becomes `👨&zwj;👦` after processing by
-                                // TinyMCE. Therefore, HTML processed by TinyMCE
-                                // needs to be normalized before it can be
-                                // compared.
-                                //
-                                // 1. Document-only: HTML is stored in `.doc`;
-                                //    ignore `.doc_blocks`.
-                                // 2. Normal mode: HTML is stored in
-                                //    `.doc_blocks`; perform a binary compare of
-                                //    `.doc`, then an HTML comparison of
-                                //    `.doc_blocks`.
-                                //
-                                // It looks like comparing HTML is risky, since
-                                // TinyMCE (or something) store emojis
-                                // differently. Perhaps we need to compare
-                                // Markdown instead of HTML? Or HTML after
-                                // processing? The second seems easier.
-                                let is_markdown_mode = cfw.metadata.mode == MARKDOWN_MODE;
-                                if (is_markdown_mode
-                                    && !compare_html(
-                                        &code_mirror_translated.doc,
-                                        &self.code_mirror_doc,
-                                    ))
-                                    || (!is_markdown_mode
-                                        && (code_mirror_translated.doc != self.code_mirror_doc
-                                            || !doc_blocks_compare(
-                                                &code_mirror_translated.doc_blocks,
-                                                self.code_mirror_doc_blocks.as_ref().unwrap(),
-                                            )))
-                                {
-                                    // Use a whole number to avoid encoding
-                                    // differences with fractional values.
-                                    // Precision loss from the u64 -> f64 cast
-                                    // is fine, since we just need a unique-ish
-                                    // version number.
-                                    cfw_version = {
-                                        #[allow(clippy::cast_precision_loss)]
-                                        let v = random::<u64>() as f64;
-                                        v
-                                    };
-                                    // The Client needs an update.
-                                    let client_contents = self.diff_code_mirror(
+                                // Use a whole number to avoid encoding
+                                // differences with fractional values. Precision
+                                // loss from the u64 -> f64 cast is fine, since
+                                // we just need a unique-ish version number.
+                                cfw_version = {
+                                    #[allow(clippy::cast_precision_loss)]
+                                    let v = random::<u64>() as f64;
+                                    v
+                                };
+                                if !self
+                                    .send_re_translation(
+                                        update_message_contents.file_path,
                                         cfw.metadata.clone(),
                                         cfw.version,
                                         cfw_version,
-                                        &code_mirror_translated,
-                                    );
-                                    debug!(
-                                        "Sending re-translation update id = {} back to the Client.",
-                                        self.id
-                                    );
-                                    queue_send_func!(self.to_client_tx.send(EditorMessage {
-                                        id: self.id,
-                                        message: EditorMessageContents::Update(
-                                            UpdateMessageContents {
-                                                file_path: update_message_contents.file_path,
-                                                // Don't change the current position, since
-                                                // the Client editing position should be
-                                                // left undisturbed.
-                                                cursor_position: None,
-                                                scroll_position: None,
-                                                is_re_translation: true,
-                                                contents: Some(client_contents),
-                                            }
-                                        )
-                                    }));
-                                    self.id += MESSAGE_ID_INCREMENT;
-                                    // Update with what was just sent to the
-                                    // client.
-                                    self.code_mirror_doc = code_mirror_translated.doc;
-                                    self.code_mirror_doc_blocks =
-                                        Some(code_mirror_translated.doc_blocks);
+                                        code_mirror_translated,
+                                    )
+                                    .await
+                                {
+                                    return false;
                                 }
                             }
                             // Correct EOL endings for use with the IDE.
@@ -1375,6 +1378,9 @@ impl TranslationTask {
                             };
                             self.version = cfw_version;
                             self.source_code = new_source_code_eol;
+                            if !self.refresh_sidebar_if_toc_edited().await {
+                                return false;
+                            }
                             new_cfw
                         }
                         Err(message) => {
@@ -1504,6 +1510,246 @@ impl TranslationTask {
 
         true
     }
+
+    /// Change the file loaded in the Client, moving this connection's cache
+    /// registration to the project containing the new file.
+    fn set_current_file(
+        &mut self,
+        // The new current file.
+        current_file: PathBuf,
+    ) {
+        // Store the canonicalized path: the comparisons against `current_file`
+        // assume every path has one spelling, which is also the spelling the
+        // cache uses. A path from the IDE is already canonical, but one from
+        // the Client may not be. As in hydration, fall back to the path as
+        // given if it doesn't exist on disk.
+        self.current_file = canonicalize(&current_file).unwrap_or(current_file);
+        // Since this is a new file, the full text hasn't been sent yet.
+        self.sent_full = false;
+        self.ide_translation_error = None;
+        // Nor has its page's sidebar, if any, loaded the TOC.
+        self.sidebar_toc = None;
+        // Drop the old registration first; see `ConnectionRegistration::new`.
+        self.cache_registration = None;
+        self.cache_registration = find_path_to_toc(&self.current_file).map(|path_to_toc| {
+            ConnectionRegistration::new(
+                &project_cache(&self.cache, &self.current_file, &path_to_toc),
+                self.connection_id.clone(),
+                self.current_file.clone(),
+                self.cache_notify_tx.clone(),
+            )
+        });
+    }
+
+    /// Respond to notifications from the cache of the current file's project.
+    /// One translation elsewhere may send several notifications, such as one
+    /// per changed fragment, so gather all those queued, then re-render each
+    /// kind of outdated content once.
+    async fn cache_notified(
+        &mut self,
+        // The notification which woke this task.
+        notification: CacheNotification,
+        // False if the Client's queue is closed.
+    ) -> bool {
+        let mut is_current_file_outdated = false;
+        let mut is_toc_outdated = false;
+        let mut is_toc_changed = false;
+        let queued = iter::from_fn(|| self.cache_notify_rx.try_recv().ok());
+        for notification in iter::once(notification).chain(queued) {
+            match notification {
+                CacheNotification::CurrentFileOutdated => is_current_file_outdated = true,
+                CacheNotification::TocOutdated => is_toc_outdated = true,
+                CacheNotification::TocChanged => is_toc_changed = true,
+            }
+        }
+        if is_current_file_outdated && !self.re_translate_current_file().await {
+            return false;
+        }
+        // Re-loading the TOC re-renders it, which also renders anew a TOC whose
+        // rendering is outdated.
+        if is_toc_changed {
+            return self.request_sidebar_toc().await;
+        }
+        if is_toc_outdated && !self.refresh_sidebar_toc().await {
+            return false;
+        }
+        true
+    }
+
+    /// Re-translate the current file after its project's cache reports that its
+    /// rendered output is outdated -- because another connection changed a
+    /// target this file cross-references, for example -- then send any change
+    /// to the Client. The source is unchanged, so the IDE isn't updated.
+    async fn re_translate_current_file(
+        &mut self,
+        // False if the Client's queue is closed.
+    ) -> bool {
+        // Until the Client has the full text, there's nothing to diff against;
+        // the full text, once sent, is translated with the current cache.
+        if !self.sent_full {
+            return true;
+        }
+        // Translate the IDE's contents, which may be newer than the file on
+        // disk; see `ide_update` for the EOL handling.
+        match source_to_codechat_for_web_string(
+            &self.source_code.replace("\r\n", "\n"),
+            &self.current_file,
+            self.version,
+            false,
+            &self.cache,
+        ) {
+            Ok((TranslationResultsString::CodeChat(ccfw), _)) => {
+                let CodeMirrorDiffable::Plain(code_mirror_translated) = ccfw.source else {
+                    panic!("Unexpected diff value.");
+                };
+                if self.re_translation_differs(&ccfw.metadata, &code_mirror_translated) {
+                    // Keep the version: the source is unchanged, and the IDE,
+                    // which receives nothing, must still agree with the Client
+                    // on the version.
+                    return self
+                        .send_re_translation(
+                            self.current_file.to_str().expect("Since the path started as a string, assume it losslessly translates back to a string.").to_string(),
+                            ccfw.metadata,
+                            self.version,
+                            self.version,
+                            code_mirror_translated,
+                        )
+                        .await;
+                }
+            }
+            // Other file types have no content which depends on the cache.
+            Ok(_) => {}
+            Err(err) => error!(
+                "Unable to re-translate {}: {err}",
+                self.current_file.display()
+            ),
+        }
+        true
+    }
+
+    /// Re-render the TOC which the Client's sidebar shows, then send the Client
+    /// the result if it changed. The Client replaces the sidebar's contents in
+    /// place, which preserves its scroll position.
+    async fn refresh_sidebar_toc(
+        &mut self,
+        // False if the Client's queue is closed.
+    ) -> bool {
+        // Until the sidebar loads the TOC, there's nothing to refresh; loading
+        // it renders the TOC from the current cache.
+        let Some(sidebar_toc) = &mut self.sidebar_toc else {
+            return true;
+        };
+        let html = match source_to_codechat_for_web_string(
+            &sidebar_toc.source.replace("\r\n", "\n"),
+            &sidebar_toc.path,
+            // A TOC's HTML doesn't include a version.
+            0.0,
+            true,
+            &self.cache,
+        ) {
+            Ok((TranslationResultsString::Toc(html), _)) => html,
+            result => {
+                error!(
+                    "Unable to render the TOC {}: {result:?}",
+                    sidebar_toc.path.display()
+                );
+                return true;
+            }
+        };
+        if html == sidebar_toc.html {
+            return true;
+        }
+        sidebar_toc.html.clone_from(&html);
+        debug!("Sending TOC update id = {} to the Client.", self.id);
+        queue_send_func!(self.to_client_tx.send(EditorMessage {
+            id: self.id,
+            message: EditorMessageContents::UpdateToc(html),
+        }));
+        self.id += MESSAGE_ID_INCREMENT;
+        true
+    }
+
+    /// Ask the IDE for the text of the TOC which the Client's sidebar shows,
+    /// after the project's cache reports that this text changed on disk. The
+    /// IDE's text, if it has the TOC open, supersedes the text on disk, as when
+    /// the sidebar first loaded the TOC. `reload_sidebar_toc` handles the IDE's
+    /// response.
+    async fn request_sidebar_toc(
+        &mut self,
+        // False if the IDE's queue is closed.
+    ) -> bool {
+        // Until the sidebar loads the TOC, there's nothing to re-load; loading
+        // it reads the TOC's current text.
+        let Some(sidebar_toc) = &self.sidebar_toc else {
+            return true;
+        };
+        let toc_path = sidebar_toc.path.clone();
+        debug!(
+            "Sending LoadFile id = {} to reload the sidebar's TOC.",
+            self.id
+        );
+        queue_send_func!(self.to_ide_tx.send(EditorMessage {
+            id: self.id,
+            // As when the sidebar loaded it, the TOC isn't loaded as the file
+            // to edit, so it isn't assigned a version.
+            message: EditorMessageContents::LoadFile(toc_path.clone(), false),
+        }));
+        self.load_file_requests
+            .insert(self.id.to_bits(), LoadFileRequest::SidebarToc(toc_path));
+        self.id += MESSAGE_ID_INCREMENT;
+        true
+    }
+
+    /// Re-render the TOC which the Client's sidebar shows from its re-loaded
+    /// text, then send the Client the result if it changed.
+    async fn reload_sidebar_toc(
+        &mut self,
+        // The TOC re-loaded.
+        toc_path: PathBuf,
+        // The TOC's text from the IDE; `None` if the IDE doesn't have the TOC
+        // open, in which case its text is read from disk.
+        ide_text: Option<String>,
+        // False if the Client's queue is closed.
+    ) -> bool {
+        let text = match ide_text {
+            Some(text) => Some(text),
+            None => match File::open(&toc_path).await {
+                Ok(mut file) => try_read_as_text(&mut file).await,
+                Err(_) => None,
+            },
+        };
+        // While the IDE responded, the Client may have left the page whose
+        // sidebar showed this TOC.
+        let Some(sidebar_toc) = self
+            .sidebar_toc
+            .as_mut()
+            .filter(|sidebar_toc| sidebar_toc.path == toc_path)
+        else {
+            return true;
+        };
+        // A TOC which can't be read -- since it was deleted, say -- keeps its
+        // last text, but may still need rendering anew.
+        if let Some(text) = text {
+            sidebar_toc.source = text;
+        }
+        self.refresh_sidebar_toc().await
+    }
+
+    /// After an edit to the current file, refresh the Client's sidebar if that
+    /// file is the TOC it shows. The edit doesn't outdate the TOC in the cache:
+    /// a file's translation never outdates the file itself.
+    async fn refresh_sidebar_if_toc_edited(
+        &mut self,
+        // False if the Client's queue is closed.
+    ) -> bool {
+        match &mut self.sidebar_toc {
+            Some(sidebar_toc) if sidebar_toc.path == self.current_file => {
+                sidebar_toc.source.clone_from(&self.source_code);
+                self.refresh_sidebar_toc().await
+            }
+            _ => true,
+        }
+    }
 }
 
 // Given a string using LF-only (Unix style) line endings, convert it to CRLF
@@ -1605,9 +1851,11 @@ fn debug_shorten<T: Debug>(val: T) -> String {
 // -----
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use crate::{
         capture::{CaptureContext, CaptureEventType, CaptureEventWire, capture_control_only},
-        processing::CodeMirrorDocBlock,
+        processing::{CodeMirrorDiffable, CodeMirrorDocBlock, source_to_codechat_for_web},
         translation::doc_blocks_compare,
     };
 
@@ -1744,5 +1992,59 @@ mod tests {
             contents: "<ol> <li> <ol> <li> 1 </ol> </li> </ol> </li>".to_string(),
         }];
         assert!(doc_blocks_compare(&ide, &client));
+    }
+
+    // Verify that a re-translation of a doc block holding hydrated
+    // cross-references and a fragment's backlink, all with math in their links,
+    // matches the Client's copy, so that a save doesn't send the Client a
+    // re-translation. The Client's HTML is the output of TinyMCE, given the
+    // re-translation and the schema options in `tinymce-config.mts`: it adds
+    // `contenteditable` to math and `data-mce-href` to links, and normalizes
+    // the quoting, while keeping the value of `data-content`.
+    #[test]
+    fn test_compare_hydrated_xref_math() {
+        let translation = source_to_codechat_for_web(
+            "// ### The $x^2$ value {#t data-gather=f}\nlet x = 1;\n// See <xref ref=\"t\"></xref> and <xref ref=\"t\">*y* $z$</xref>.<fragment id=\"f\"></fragment>\n",
+            Path::new("foo.js"),
+            0.0,
+            false,
+            None,
+        )
+        .unwrap();
+        let CodeMirrorDiffable::Plain(code_mirror) = translation.source else {
+            panic!("No diff!");
+        };
+        let ide = vec![code_mirror.doc_blocks[1].clone()];
+        let client = vec![CodeMirrorDocBlock {
+            contents: r##"<p>See <xref contenteditable="false" data-content="" ref="t"><a href="#t" data-mce-href="#t">The <span class="math math-inline mceNonEditable" contenteditable="false">\(x^2\)</span> value</a></xref> and <xref data-content="&amp;lt;em&amp;gt;y&amp;lt;/em&amp;gt; &amp;lt;span class=&amp;quot;math math-inline&amp;quot;&amp;gt;z&amp;lt;/span&amp;gt;" contenteditable="false" ref="t"><a href="#t" data-mce-href="#t"><em>y</em> <span class="math math-inline mceNonEditable" contenteditable="false">\(z\)</span></a></xref>.<fragment contenteditable="false" id="f">See <a href="#t" data-mce-href="#t">The <span class="math math-inline mceNonEditable" contenteditable="false">\(x^2\)</span> value</a></fragment></p>"##.to_string(),
+            ..ide[0].clone()
+        }];
+        assert!(doc_blocks_compare(&ide, &client), "{}", ide[0].contents);
+    }
+
+    // Verify that a re-translation of a gather list holding a fragment's math
+    // matches the Client's copy, for the same reason as
+    // `test_compare_hydrated_xref_math`. Unlike the math in a cross-reference,
+    // which hydration renders in place, this math is stored in the fragment's
+    // content.
+    #[test]
+    fn test_compare_gathered_math() {
+        let translation = source_to_codechat_for_web(
+            "// <fragment id=\"f\"></fragment>Math $x^2$.\nlet a = 1;\n// <h3 id=\"g\" data-gather=\"f\">Gathered</h3>\n",
+            Path::new("foo.js"),
+            0.0,
+            false,
+            None,
+        )
+        .unwrap();
+        let CodeMirrorDiffable::Plain(code_mirror) = translation.source else {
+            panic!("No diff!");
+        };
+        let ide = vec![code_mirror.doc_blocks[1].clone()];
+        let client = vec![CodeMirrorDocBlock {
+            contents: "<h3 id=\"g\" class=\"cc-gather\" data-gather=\"f\">Gathered</h3><div class=\"cc-gather-items\" contenteditable=\"false\"><p class=\"cc-gather-item-link\">From <a href=\"#f\" data-mce-href=\"#f\">foo.js</a>:</p><div class=\"cc-fragment-doc\"><pre class=\"cc-fragment-indent\"><span class=\"cc-line-number\">1</span></pre><div class=\"cc-fragment-doc-contents\"><p>Math <span class=\"math math-inline mceNonEditable\" contenteditable=\"false\">\\(x^2\\)</span>.</p></div></div><pre class=\"cc-fragment-code\"><span class=\"cc-line-number\">2</span>let a = 1;\n</pre></div>".to_string(),
+            ..ide[0].clone()
+        }];
+        assert!(doc_blocks_compare(&ide, &client), "{}", ide[0].contents);
     }
 }

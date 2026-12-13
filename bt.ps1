@@ -1,4 +1,5 @@
-# Copyright (C) 2026 Bryan A. Jones.
+# The CodeChat Editor, a word processor for software developers.<br>Copyright
+# (C) 2024-2026 Bryan A. Jones.
 #
 # This file is part of the CodeChat Editor.
 #
@@ -14,13 +15,19 @@
 #
 # You should have received a copy of the GNU General Public License along with
 # the CodeChat Editor. If not, see
-# [http://www.gnu.org/licenses/](http://www.gnu.org/licenses/).
-#
-# # `bt` -- Shortcut to run the CodeChat Editor build tool
+# [http://www.gnu.org/licenses](http://www.gnu.org/licenses).
 
-# See [passing all command-line arguments](https://www.scivision.dev/powershell-pass-all-command-args/).
-$manifest_path = Join-Path -Path $PSScriptRoot -ChildPath ../builder/Cargo.toml
+# `bt.ps1` -- Shortcut to run the CodeChat Editor build tool
+# ==========================================================
+#
+# See
+# [passing all command-line arguments](https://www.scivision.dev/powershell-pass-all-command-args/).
+# <fragment id="cc-MhYeYCCTxn"></fragment>
+$manifest_path = Join-Path -Path $PSScriptRoot -ChildPath builder/Cargo.toml
 echo $manifest_path
 cargo run --manifest-path=$manifest_path -- $args
+# A script's success, as seen by its caller's `&&`, doesn't reflect the exit
+# code of its last native command; pass it on explicitly.
+exit $LASTEXITCODE
 
 # CodeChat Editor lexer: python

@@ -1,4 +1,5 @@
-// Copyright (C) 2026 Bryan A. Jones.
+// The CodeChat Editor, a word processor for software developers.<br>Copyright
+// (C) 2024-2026 Bryan A. Jones.
 //
 // This file is part of the CodeChat Editor. The CodeChat Editor is free
 // software: you can redistribute it and/or modify it under the terms of the GNU
@@ -19,23 +20,28 @@
 //! These are functional tests of the overall system, performed by attaching a
 //! testing IDE to generate commands then observe results, along with a browser
 //! tester.
-//!
-//! To run this test, execute `cargo test --test overall <optional_test_name>`
-//! in the `server/` directory.
 // Imports
 // -------
 //
 // ### Standard library
-use std::{fmt::Write, path::PathBuf, time::Duration};
+use std::{
+    fmt::Write,
+    fs,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
 
 // ### Third-party
 use dunce::canonicalize;
+use indoc::indoc;
 use pretty_assertions::assert_eq;
+use serde_json::json;
 use thirtyfour::{
-    By, Key, WebDriver,
+    By, Key, WebDriver, WebElement,
     error::WebDriverError,
     prelude::{ElementQueryable, ElementWaitable},
 };
+use tokio::time::sleep;
 
 // ### Local
 use crate::common::{
@@ -827,4 +833,1572 @@ async fn test_named_anchor_round_trip_core(
     assert_no_more_messages(&codechat_server).await;
 
     Ok(())
+}
+
+make_test!(
+    test_xref_optional_content_round_trip,
+    test_xref_optional_content_round_trip_core
+);
+
+// Verify using TinyMCE what the Server's tests of optional content assume,
+// since they use hand-written copies of its output (see
+// `test_compare_hydrated_xref_math` in
+// [translation.rs](../../src/translation.rs)). TinyMCE must keep a
+// cross-reference's `data-content`, which isn't in the schema in
+// [tinymce-config.mts](../../../client/src/tinymce-config.mts), so that an edit
+// elsewhere in the doc block leaves the source of the optional content
+// unchanged. Its output must also match a re-translation; otherwise, the
+// Client's result for the re-translation the Server then sends fails this
+// test's last check.
+async fn test_xref_optional_content_round_trip_core(
+    // The Server, through which the test plays the IDE.
+    codechat_server: CodeChatEditorServerLog,
+    // The browser showing the Client.
+    driver: WebDriver,
+    // The directory in which to create `test.py`.
+    test_dir: PathBuf,
+    // WebDriver's errors; failed checks panic instead.
+) -> Result<(), WebDriverError> {
+    let orig_text = indoc!(
+        r#"
+        # <h1 id="t">Title</h1>
+        #
+        # See <xref ref="t">the *title* and $x^2$</xref>.
+        "#
+    )
+    .to_string();
+    let path = test_dir.join("test.py");
+    fs::write(&path, &orig_text).unwrap();
+    let path_str = canonicalize(&path).unwrap().to_str().unwrap().to_string();
+    let version = 0.0;
+    perform_loadfile(
+        &codechat_server,
+        &test_dir,
+        "test.py",
+        Some((orig_text, version)),
+        false,
+        6.0,
+    )
+    .await;
+
+    // Target the iframe containing the Client.
+    select_codechat_iframe(&driver).await;
+
+    // Move the TinyMCE editor into the doc block by clicking on its heading.
+    // Click its contents, not the enclosing `.CodeChat-doc`: the top left of
+    // that is covered by the empty indent, which is 1ch wide (see
+    // `.CodeChat-doc-indent:empty` in
+    // [CodeChatEditorBase.css](../../../client/src/css/CodeChatEditorBase.css)).
+    // Except for Consolas, which only Windows has, a 1ch indent is wide enough
+    // to take the click, which then neither moves TinyMCE nor sends a cursor
+    // update.
+    let doc_block_contents = driver
+        .query(By::Css(".CodeChat-doc-contents"))
+        .first()
+        .await
+        .unwrap();
+    click_element_top_left(&driver, &doc_block_contents)
+        .await
+        .unwrap();
+    let cursor_update = || {
+        EditorMessageContents::Update(UpdateMessageContents {
+            file_path: path_str.clone(),
+            cursor_position: Some(CursorPosition::Line(1)),
+            scroll_position: Some(1.0),
+            is_re_translation: false,
+            contents: None,
+        })
+    };
+    let mut client_id = INITIAL_CLIENT_MESSAGE_ID;
+    assert_eq!(
+        codechat_server.get_message_timeout(TIMEOUT).await.unwrap(),
+        EditorMessage {
+            id: client_id,
+            message: cursor_update(),
+        }
+    );
+    codechat_server.send_result(client_id, None).await.unwrap();
+    client_id += MESSAGE_ID_INCREMENT;
+
+    // Refind it, since it's now switched with a TinyMCE editor.
+    let tinymce_contents = driver.query(By::Id("TinyMCE-inst")).first().await.unwrap();
+    tinymce_contents.wait_until().clickable().await.unwrap();
+    driver
+        .query(By::Css("#TinyMCE-inst xref[data-content] a em"))
+        .desc("a cross-reference in TinyMCE, with its optional content")
+        .first()
+        .await
+        .unwrap();
+    // Type at the start of the heading, since where the click places the caret
+    // depends on the font.
+    beginning_of_line(&tinymce_contents, "z").await.unwrap();
+
+    // Only the heading changes.
+    let msg = optional_message(&codechat_server, &mut client_id, cursor_update()).await;
+    let client_version = get_version(&msg);
+    assert_eq!(
+        msg,
+        EditorMessage {
+            id: client_id,
+            message: EditorMessageContents::Update(UpdateMessageContents {
+                file_path: path_str.clone(),
+                cursor_position: Some(CursorPosition::Line(1)),
+                scroll_position: Some(1.0),
+                is_re_translation: false,
+                contents: Some(CodeChatForWeb {
+                    metadata: SourceFileMetadata {
+                        mode: "python".to_string(),
+                    },
+                    source: CodeMirrorDiffable::Diff(CodeMirrorDiff {
+                        doc: vec![StringDiff {
+                            from: 0,
+                            to: Some(24),
+                            insert: "# <h1 id=\"t\">zTitle</h1>\n".to_string(),
+                        }],
+                        doc_blocks: vec![],
+                        version,
+                    }),
+                    version: client_version,
+                }),
+            })
+        }
+    );
+    codechat_server.send_result(client_id, None).await.unwrap();
+
+    assert_no_more_messages(&codechat_server).await;
+
+    Ok(())
+}
+
+make_test!(
+    test_untranslatable_source_toast,
+    test_untranslatable_source_toast_core
+);
+
+// When the IDE sends source which can't be translated, the Client shows one
+// toast, however many such updates arrive, and keeps showing the last source
+// which could be translated, read-only. See `ide_update` in
+// [translation.rs](../../src/translation.rs).
+async fn test_untranslatable_source_toast_core(
+    // The Server, through which the test plays the IDE.
+    codechat_server: CodeChatEditorServerLog,
+    // The browser showing the Client.
+    driver: WebDriver,
+    // The directory in which to create `test.py`.
+    test_dir: PathBuf,
+    // WebDriver's errors; failed checks panic instead.
+) -> Result<(), WebDriverError> {
+    let orig_text = "# Before.\n".to_string();
+    let path = test_dir.join("test.py");
+    fs::write(&path, &orig_text).unwrap();
+    let path_str = canonicalize(&path).unwrap().to_str().unwrap().to_string();
+    perform_loadfile(
+        &codechat_server,
+        &test_dir,
+        "test.py",
+        Some((orig_text, 0.0)),
+        false,
+        6.0,
+    )
+    .await;
+
+    // Target the iframe containing the Client.
+    select_codechat_iframe(&driver).await;
+
+    // A lexer directive naming an unknown lexer can't be translated. Pausing
+    // twice while typing it sends two updates. Obscure this, so that this file
+    // can be successfully lexed by the CodeChat Editor.
+    for version in [1.0, 2.0] {
+        let ide_id = codechat_server
+            .send_message_update_plain(
+                path_str.clone(),
+                Some((
+                    concat!("# CodeChat Editor ", "lexer: nope\ncode\n# more\n").to_string(),
+                    version,
+                )),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            codechat_server.get_message_timeout(TIMEOUT).await.unwrap(),
+            EditorMessage {
+                id: ide_id,
+                message: EditorMessageContents::Result(Ok(ResultOkTypes::Void)),
+            }
+        );
+    }
+
+    let toast = driver
+        .query(By::Css(".toastify"))
+        .and_displayed()
+        .desc("the toast reporting the error")
+        .first()
+        .await
+        .unwrap();
+    let toast_text = toast.text().await.unwrap();
+    assert!(
+        toast_text.contains("unknown lexer nope"),
+        "Unexpected toast: {toast_text}"
+    );
+
+    // Typing in a doc block, then in a code block, changes neither. The doc
+    // block comes first: typing in the read-only code block moves TinyMCE into
+    // the doc block, which would replace the contents div clicked below. Click
+    // the contents, for the reason given in
+    // `test_xref_optional_content_round_trip_core`.
+    let doc_block = driver
+        .query(By::Css(".CodeChat-doc-contents"))
+        .first()
+        .await?;
+    click_element_top_left(&driver, &doc_block).await?;
+    // Find TinyMCE once the click moves it into the doc block.
+    let tinymce_contents = driver.query(By::Id("TinyMCE-inst")).first().await?;
+    tinymce_contents.wait_until().clickable().await?;
+    tinymce_contents.send_keys("z").await?;
+    // The only line of code is the blank line which follows the doc block.
+    let code_line_css = By::Css(".cm-line");
+    let code_line = driver.query(code_line_css.clone()).first().await?;
+    code_line.click().await?;
+    code_line.send_keys("y").await?;
+    // Only the cursor moves. This also gives a second toast time to appear, as
+    // it would if the Client sent an edit, which the Server rejects.
+    let mut client_id = INITIAL_CLIENT_MESSAGE_ID;
+    assert_eq!(
+        next_unhandled_message(&codechat_server, &mut client_id, SETTLE_TIME).await,
+        None
+    );
+    assert_eq!(
+        driver.find_all(By::Css(".toastify")).await.unwrap().len(),
+        1
+    );
+    let code_line_text = driver.query(code_line_css).first().await?.text().await?;
+    assert_eq!(code_line_text, "");
+    let doc_block_css = By::Css(".CodeChat-doc-contents");
+    let doc_block_text = driver
+        .query(doc_block_css.clone())
+        .first()
+        .await?
+        .text()
+        .await?;
+    assert_eq!(doc_block_text, "Before.");
+
+    // Once the source can be translated, the Client shows it, and its edits
+    // reach the IDE again.
+    let ide_id = codechat_server
+        .send_message_update_plain(path_str, Some(("# After.\n".to_string(), 3.0)), None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        codechat_server.get_message_timeout(TIMEOUT).await.unwrap(),
+        EditorMessage {
+            id: ide_id,
+            message: EditorMessageContents::Result(Ok(ResultOkTypes::Void)),
+        }
+    );
+    let doc_block_text = driver.query(doc_block_css).first().await?.text().await?;
+    assert_eq!(doc_block_text, "After.");
+    tinymce_contents.send_keys("x").await?;
+    let msg = next_unhandled_message(&codechat_server, &mut client_id, TIMEOUT)
+        .await
+        .unwrap();
+    assert_eq!(msg.id, client_id);
+    assert!(
+        matches!(
+            &msg.message,
+            EditorMessageContents::Update(UpdateMessageContents {
+                contents: Some(_),
+                ..
+            })
+        ),
+        "Expected an edit: {msg:#?}"
+    );
+    codechat_server.send_result(client_id, None).await.unwrap();
+
+    assert_no_more_messages(&codechat_server).await;
+
+    Ok(())
+}
+
+// ### Links
+//
+// #### In non-editable content
+//
+// A right click on a link in non-editable content shows a context menu whose
+// only item, "Open link", follows that link, while a right click beside the
+// link offers no "Open link". The keyboard opens the same menu on a selected
+// non-editable element, following its first link. See `addLinkMenu` in
+// [tinymce-config.mts](../../../client/src/tinymce-config.mts) and `Links in
+// hydrated content` in [cache-spec.md](../../src/processing/cache-spec.md).
+make_test!(
+    test_open_non_editable_link,
+    test_open_non_editable_link_core
+);
+
+async fn test_open_non_editable_link_core(
+    // The Server, through which the test plays the IDE.
+    codechat_server: CodeChatEditorServerLog,
+    // The browser showing the Client.
+    driver: WebDriver,
+    // The directory holding `test.md` and the `other.md` it links to.
+    test_dir: PathBuf,
+    // WebDriver's errors; failed checks panic instead.
+) -> Result<(), WebDriverError> {
+    open_markdown_non_editable_link(codechat_server, driver, test_dir, MenuTrigger::Pointer).await
+}
+
+make_test!(
+    test_open_non_editable_link_keyboard,
+    test_open_non_editable_link_keyboard_core
+);
+
+async fn test_open_non_editable_link_keyboard_core(
+    // The Server, through which the test plays the IDE.
+    codechat_server: CodeChatEditorServerLog,
+    // The browser showing the Client.
+    driver: WebDriver,
+    // The directory holding `test.md` and the `other.md` it links to.
+    test_dir: PathBuf,
+    // WebDriver's errors; failed checks panic instead.
+) -> Result<(), WebDriverError> {
+    open_markdown_non_editable_link(codechat_server, driver, test_dir, MenuTrigger::Keyboard).await
+}
+
+make_test!(
+    test_open_non_editable_link_beside,
+    test_open_non_editable_link_beside_core
+);
+
+async fn test_open_non_editable_link_beside_core(
+    // The Server, through which the test plays the IDE.
+    codechat_server: CodeChatEditorServerLog,
+    // The browser showing the Client.
+    driver: WebDriver,
+    // The directory holding `test.md`.
+    test_dir: PathBuf,
+    // WebDriver's errors; failed checks panic instead.
+) -> Result<(), WebDriverError> {
+    load_markdown_non_editable_link(&codechat_server, &driver, &test_dir).await;
+
+    // Right-click the text preceding the link. Pressing a non-editable element
+    // selects it, leaving TinyMCE in the state in which the keyboard opens the
+    // menu, so this checks that the Client doesn't mistake this right click for
+    // the keyboard.
+    let non_editable = query_markdown_non_editable(&driver).await?;
+    let rect = non_editable.rect().await?;
+    driver
+        .action_chain()
+        .move_to_element_with_offset(
+            &non_editable,
+            (-rect.width / 2.0 + 8.0) as i64,
+            (-rect.height / 2.0 + 8.0) as i64,
+        )
+        .context_click()
+        .perform()
+        .await?;
+    // Give a menu time to appear, were the Client to show one.
+    sleep(SETTLE_TIME).await;
+    for menu_item in driver
+        .query(By::Css(".tox-menu [role='menuitem']"))
+        .nowait()
+        .all_from_selector()
+        .await?
+    {
+        assert_ne!(menu_item.text().await?, "Open link");
+    }
+
+    Ok(())
+}
+
+// In a source file, unlike a Markdown document, a doc block becomes a TinyMCE
+// editor only once it's focused (see `DocBlockPlugin` in
+// [CodeMirror-integration.mts](../../../client/src/CodeMirror-integration.mts)),
+// and the cache, not the test, supplies the non-editable content. This test
+// right-clicks a link in a doc block which isn't yet an editor.
+make_test!(
+    test_open_non_editable_link_py_unfocused,
+    test_open_non_editable_link_py_unfocused_core,
+    ignore = "a right click makes a doc block a TinyMCE editor only after the context menu event, so TinyMCE never shows its menu"
+);
+
+async fn test_open_non_editable_link_py_unfocused_core(
+    codechat_server: CodeChatEditorServerLog,
+    driver: WebDriver,
+    test_dir: PathBuf,
+) -> Result<(), WebDriverError> {
+    let link_css = "fragment#test-fragment a";
+    let mut client_id = load_link_project(&codechat_server, &driver, &test_dir, link_css).await?;
+    open_link_from_context_menu(
+        &driver,
+        link_css,
+        MenuTrigger::Pointer,
+        NON_EDITABLE_LINK_MENU,
+    )
+    .await?;
+    assert_requests_file(&codechat_server, &mut client_id, &test_dir.join("other.py")).await;
+
+    Ok(())
+}
+
+// Each of the remaining tests clicks into the doc block holding a link, then
+// follows that link: a link in math, a cross-reference, a fragment's backlinks,
+// or a gather list, leading either to `other.py` or elsewhere in `test.py`.
+make_test!(
+    test_open_non_editable_link_py_math,
+    test_open_non_editable_link_py_math_core,
+    ignore =
+        "MathJax's own context menu handles a right click on math, so TinyMCE never shows its menu"
+);
+
+async fn test_open_non_editable_link_py_math_core(
+    codechat_server: CodeChatEditorServerLog,
+    driver: WebDriver,
+    test_dir: PathBuf,
+) -> Result<(), WebDriverError> {
+    follow_link_project_link(
+        codechat_server,
+        driver,
+        test_dir,
+        "mjx-container a",
+        LinkDestination::OtherFile,
+    )
+    .await
+}
+
+make_test!(
+    test_open_non_editable_link_py_xref,
+    test_open_non_editable_link_py_xref_core
+);
+
+async fn test_open_non_editable_link_py_xref_core(
+    codechat_server: CodeChatEditorServerLog,
+    driver: WebDriver,
+    test_dir: PathBuf,
+) -> Result<(), WebDriverError> {
+    follow_link_project_link(
+        codechat_server,
+        driver,
+        test_dir,
+        "xref[ref='other-target'] a",
+        LinkDestination::OtherFile,
+    )
+    .await
+}
+
+make_test!(
+    test_open_non_editable_link_py_xref_same_file,
+    test_open_non_editable_link_py_xref_same_file_core,
+    ignore = "the Client doesn't follow a link to an id elsewhere in the current file"
+);
+
+async fn test_open_non_editable_link_py_xref_same_file_core(
+    codechat_server: CodeChatEditorServerLog,
+    driver: WebDriver,
+    test_dir: PathBuf,
+) -> Result<(), WebDriverError> {
+    follow_link_project_link(
+        codechat_server,
+        driver,
+        test_dir,
+        "xref[ref='test-target'] a",
+        LinkDestination::ThisFile("test-target"),
+    )
+    .await
+}
+
+make_test!(
+    test_open_non_editable_link_py_fragment,
+    test_open_non_editable_link_py_fragment_core
+);
+
+async fn test_open_non_editable_link_py_fragment_core(
+    codechat_server: CodeChatEditorServerLog,
+    driver: WebDriver,
+    test_dir: PathBuf,
+) -> Result<(), WebDriverError> {
+    follow_link_project_link(
+        codechat_server,
+        driver,
+        test_dir,
+        "fragment#test-fragment a",
+        LinkDestination::OtherFile,
+    )
+    .await
+}
+
+make_test!(
+    test_open_non_editable_link_py_fragment_same_file,
+    test_open_non_editable_link_py_fragment_same_file_core,
+    ignore = "the Client doesn't follow a link to an id elsewhere in the current file"
+);
+
+async fn test_open_non_editable_link_py_fragment_same_file_core(
+    codechat_server: CodeChatEditorServerLog,
+    driver: WebDriver,
+    test_dir: PathBuf,
+) -> Result<(), WebDriverError> {
+    follow_link_project_link(
+        codechat_server,
+        driver,
+        test_dir,
+        "fragment#test-near-fragment a",
+        LinkDestination::ThisFile("test-far-gather"),
+    )
+    .await
+}
+
+make_test!(
+    test_open_non_editable_link_py_gather,
+    test_open_non_editable_link_py_gather_core
+);
+
+async fn test_open_non_editable_link_py_gather_core(
+    codechat_server: CodeChatEditorServerLog,
+    driver: WebDriver,
+    test_dir: PathBuf,
+) -> Result<(), WebDriverError> {
+    follow_link_project_link(
+        codechat_server,
+        driver,
+        test_dir,
+        ".cc-gather-items a[href$='#other-fragment']",
+        LinkDestination::OtherFile,
+    )
+    .await
+}
+
+make_test!(
+    test_open_non_editable_link_py_gather_same_file,
+    test_open_non_editable_link_py_gather_same_file_core,
+    ignore = "the Client doesn't follow a link to an id elsewhere in the current file"
+);
+
+async fn test_open_non_editable_link_py_gather_same_file_core(
+    codechat_server: CodeChatEditorServerLog,
+    driver: WebDriver,
+    test_dir: PathBuf,
+) -> Result<(), WebDriverError> {
+    follow_link_project_link(
+        codechat_server,
+        driver,
+        test_dir,
+        ".cc-gather-items a[href$='#test-far-fragment']",
+        LinkDestination::ThisFile("test-far-fragment"),
+    )
+    .await
+}
+
+// #### In a doc block not holding TinyMCE
+//
+// Links in a doc block which isn't yet a TinyMCE editor act as they do in the
+// one which is: a plain click moves TinyMCE into the doc block without
+// following the link, while a Ctrl+click (Cmd+click on macOS) follows it. See
+// `Link navigation` in [implementation.md](../../../docs/implementation.md).
+make_test!(
+    test_click_link_py_unfocused,
+    test_click_link_py_unfocused_core
+);
+
+async fn test_click_link_py_unfocused_core(
+    codechat_server: CodeChatEditorServerLog,
+    driver: WebDriver,
+    test_dir: PathBuf,
+) -> Result<(), WebDriverError> {
+    let mut client_id =
+        click_unfocused_link(&codechat_server, &driver, &test_dir, PLAIN_LINK_CSS, &[]).await?;
+    let link =
+        assert_not_followed(&codechat_server, &driver, &mut client_id, PLAIN_LINK_CSS).await?;
+    // The cursor lands where the click did, in the link.
+    assert_cursor_in(&driver, &link).await
+}
+
+make_test!(
+    test_ctrl_click_link_py_unfocused,
+    test_ctrl_click_link_py_unfocused_core
+);
+
+async fn test_ctrl_click_link_py_unfocused_core(
+    codechat_server: CodeChatEditorServerLog,
+    driver: WebDriver,
+    test_dir: PathBuf,
+) -> Result<(), WebDriverError> {
+    let mut client_id = click_unfocused_link(
+        &codechat_server,
+        &driver,
+        &test_dir,
+        PLAIN_LINK_CSS,
+        &[FOLLOW_KEY],
+    )
+    .await?;
+    assert_requests_file(&codechat_server, &mut client_id, &test_dir.join("other.py")).await;
+    Ok(())
+}
+
+// As in TinyMCE, a click holding both Ctrl and Alt, which AltGr reports on
+// Windows, doesn't follow the link.
+make_test!(
+    test_ctrl_alt_click_link_py_unfocused,
+    test_ctrl_alt_click_link_py_unfocused_core
+);
+
+async fn test_ctrl_alt_click_link_py_unfocused_core(
+    codechat_server: CodeChatEditorServerLog,
+    driver: WebDriver,
+    test_dir: PathBuf,
+) -> Result<(), WebDriverError> {
+    let mut client_id = click_unfocused_link(
+        &codechat_server,
+        &driver,
+        &test_dir,
+        PLAIN_LINK_CSS,
+        &[Key::Control, Key::Alt],
+    )
+    .await?;
+    assert_not_followed(&codechat_server, &driver, &mut client_id, PLAIN_LINK_CSS).await?;
+    Ok(())
+}
+
+// Focusing a link from the keyboard, as the Tab key does, likewise moves
+// TinyMCE into the doc block without following the link, placing the cursor at
+// the link's start.
+make_test!(
+    test_focus_link_py_unfocused,
+    test_focus_link_py_unfocused_core
+);
+
+async fn test_focus_link_py_unfocused_core(
+    codechat_server: CodeChatEditorServerLog,
+    driver: WebDriver,
+    test_dir: PathBuf,
+) -> Result<(), WebDriverError> {
+    let mut client_id =
+        load_link_project(&codechat_server, &driver, &test_dir, PLAIN_LINK_CSS).await?;
+    let link = query_unfocused_link(&driver, PLAIN_LINK_CSS).await?;
+    driver
+        .execute("arguments[0].focus();", vec![link.to_json()?])
+        .await?;
+    let link =
+        assert_not_followed(&codechat_server, &driver, &mut client_id, PLAIN_LINK_CSS).await?;
+    assert_cursor_in(&driver, &link).await
+}
+
+// The same, for a link in non-editable content. TinyMCE keeps the cursor out of
+// that content, placing it beside the content instead, so these tests don't
+// check where the cursor lands.
+make_test!(
+    test_click_non_editable_link_py_unfocused,
+    test_click_non_editable_link_py_unfocused_core
+);
+
+async fn test_click_non_editable_link_py_unfocused_core(
+    codechat_server: CodeChatEditorServerLog,
+    driver: WebDriver,
+    test_dir: PathBuf,
+) -> Result<(), WebDriverError> {
+    let link_css = "fragment#test-fragment a";
+    let mut client_id =
+        click_unfocused_link(&codechat_server, &driver, &test_dir, link_css, &[]).await?;
+    assert_not_followed(&codechat_server, &driver, &mut client_id, link_css).await?;
+    Ok(())
+}
+
+make_test!(
+    test_ctrl_click_non_editable_link_py_unfocused,
+    test_ctrl_click_non_editable_link_py_unfocused_core
+);
+
+async fn test_ctrl_click_non_editable_link_py_unfocused_core(
+    codechat_server: CodeChatEditorServerLog,
+    driver: WebDriver,
+    test_dir: PathBuf,
+) -> Result<(), WebDriverError> {
+    let link_css = "fragment#test-fragment a";
+    let mut client_id = click_unfocused_link(
+        &codechat_server,
+        &driver,
+        &test_dir,
+        link_css,
+        &[FOLLOW_KEY],
+    )
+    .await?;
+    assert_requests_file(&codechat_server, &mut client_id, &test_dir.join("other.py")).await;
+    Ok(())
+}
+
+// #### In the doc block holding TinyMCE
+//
+// There, the Client takes Ctrl+click (Cmd+click on macOS) and Alt+Enter from
+// TinyMCE's link plugin, following links as it does everywhere else. Alt+Enter
+// follows the link holding the cursor, or the first link in a selected
+// non-editable element. See `takeLinkGestures` in
+// [tinymce-config.mts](../../../client/src/tinymce-config.mts) and `Link
+// navigation` in [implementation.md](../../../docs/implementation.md).
+make_test!(test_ctrl_click_link_py, test_ctrl_click_link_py_core);
+
+async fn test_ctrl_click_link_py_core(
+    codechat_server: CodeChatEditorServerLog,
+    driver: WebDriver,
+    test_dir: PathBuf,
+) -> Result<(), WebDriverError> {
+    let mut client_id =
+        load_link_project(&codechat_server, &driver, &test_dir, PLAIN_LINK_CSS).await?;
+    let link_css = click_into_link_doc_block(&driver, PLAIN_LINK_CSS).await?;
+    let link = driver
+        .query(By::Css(link_css))
+        .desc("the link to follow")
+        .first()
+        .await?;
+    click_holding(&driver, &link, &[FOLLOW_KEY]).await?;
+    assert_requests_file(&codechat_server, &mut client_id, &test_dir.join("other.py")).await;
+    Ok(())
+}
+
+// A plain click on a link which opens in a new tab places the cursor, as on any
+// other link. The Server's sanitizer strips a link's `target` (see
+// `AMMONIA_OPTIONS` in [processing.rs](../../src/processing.rs)), so this test
+// gives the link the target which TinyMCE's link dialog sets for a new window.
+make_test!(test_click_new_tab_link_py, test_click_new_tab_link_py_core);
+
+async fn test_click_new_tab_link_py_core(
+    // The Server, through which the test plays the IDE.
+    codechat_server: CodeChatEditorServerLog,
+    // The browser showing the Client.
+    driver: WebDriver,
+    // The directory in which to create the project.
+    test_dir: PathBuf,
+    // WebDriver's errors; failed checks panic instead.
+) -> Result<(), WebDriverError> {
+    let mut client_id =
+        load_link_project(&codechat_server, &driver, &test_dir, PLAIN_LINK_CSS).await?;
+    let link_css = click_into_link_doc_block(&driver, PLAIN_LINK_CSS).await?;
+    let link = driver
+        .query(By::Css(link_css))
+        .desc("the link to click")
+        .first()
+        .await?;
+    driver
+        .execute("arguments[0].target = '_blank';", vec![link.to_json()?])
+        .await?;
+    click_holding(&driver, &link, &[]).await?;
+    let link =
+        assert_not_followed(&codechat_server, &driver, &mut client_id, PLAIN_LINK_CSS).await?;
+    assert_cursor_in(&driver, &link).await
+}
+
+make_test!(
+    test_ctrl_click_non_editable_link,
+    test_ctrl_click_non_editable_link_core
+);
+
+async fn test_ctrl_click_non_editable_link_core(
+    codechat_server: CodeChatEditorServerLog,
+    driver: WebDriver,
+    test_dir: PathBuf,
+) -> Result<(), WebDriverError> {
+    load_markdown_non_editable_link(&codechat_server, &driver, &test_dir).await;
+    let link = driver
+        .query(By::Css(format!("{DOC_BLOCK_CSS} a")))
+        .desc("the link to follow")
+        .first()
+        .await?;
+    click_holding(&driver, &link, &[FOLLOW_KEY]).await?;
+    let mut client_id = INITIAL_CLIENT_MESSAGE_ID;
+    assert_requests_file(&codechat_server, &mut client_id, &test_dir.join("other.md")).await;
+    Ok(())
+}
+
+make_test!(test_alt_enter_link_py, test_alt_enter_link_py_core);
+
+async fn test_alt_enter_link_py_core(
+    codechat_server: CodeChatEditorServerLog,
+    driver: WebDriver,
+    test_dir: PathBuf,
+) -> Result<(), WebDriverError> {
+    // A plain click on the link places the cursor in it.
+    let mut client_id =
+        click_unfocused_link(&codechat_server, &driver, &test_dir, PLAIN_LINK_CSS, &[]).await?;
+    let link =
+        assert_not_followed(&codechat_server, &driver, &mut client_id, PLAIN_LINK_CSS).await?;
+    assert_cursor_in(&driver, &link).await?;
+    press_alt_enter(&driver).await?;
+    assert_requests_file(&codechat_server, &mut client_id, &test_dir.join("other.py")).await;
+    Ok(())
+}
+
+make_test!(
+    test_alt_enter_non_editable_link,
+    test_alt_enter_non_editable_link_core
+);
+
+async fn test_alt_enter_non_editable_link_core(
+    codechat_server: CodeChatEditorServerLog,
+    driver: WebDriver,
+    test_dir: PathBuf,
+) -> Result<(), WebDriverError> {
+    load_markdown_non_editable_link(&codechat_server, &driver, &test_dir).await;
+    // Click the text preceding the link; the press selects the non-editable
+    // element enclosing it.
+    let non_editable = query_markdown_non_editable(&driver).await?;
+    click_element_top_left(&driver, &non_editable).await?;
+    press_alt_enter(&driver).await?;
+    let mut client_id = INITIAL_CLIENT_MESSAGE_ID;
+    assert_requests_file(&codechat_server, &mut client_id, &test_dir.join("other.md")).await;
+    Ok(())
+}
+
+// The Client's context menu replaces the link plugin's. For an editable link,
+// it keeps the plugin's items for editing the link, while its "Open link"
+// follows the link as a Ctrl+click does. See `addLinkMenu` in
+// [tinymce-config.mts](../../../client/src/tinymce-config.mts).
+make_test!(test_open_link_py, test_open_link_py_core);
+
+async fn test_open_link_py_core(
+    // The Server, through which the test plays the IDE.
+    codechat_server: CodeChatEditorServerLog,
+    // The browser showing the Client.
+    driver: WebDriver,
+    // The directory in which to create the project.
+    test_dir: PathBuf,
+    // WebDriver's errors; failed checks panic instead.
+) -> Result<(), WebDriverError> {
+    let mut client_id =
+        load_link_project(&codechat_server, &driver, &test_dir, PLAIN_LINK_CSS).await?;
+    let link_css = click_into_link_doc_block(&driver, PLAIN_LINK_CSS).await?;
+    open_link_from_context_menu(&driver, &link_css, MenuTrigger::Pointer, EDITABLE_LINK_MENU)
+        .await?;
+    assert_requests_file(&codechat_server, &mut client_id, &test_dir.join("other.py")).await;
+    Ok(())
+}
+
+// `followLink` looks for a link's id throughout the Client, not just in the doc
+// block holding TinyMCE, so "Open link" follows a link to an id in another doc
+// block. CodeMirror renders this one, since it's near the link; see the TODO in
+// `followLink` for a target which CodeMirror hasn't rendered.
+make_test!(
+    test_open_link_py_near_target,
+    test_open_link_py_near_target_core
+);
+
+async fn test_open_link_py_near_target_core(
+    // The Server, through which the test plays the IDE.
+    codechat_server: CodeChatEditorServerLog,
+    // The browser showing the Client.
+    driver: WebDriver,
+    // The directory in which to create the project.
+    test_dir: PathBuf,
+    // WebDriver's errors; failed checks panic instead.
+) -> Result<(), WebDriverError> {
+    let link_css = "a[href='#test-near-target']";
+    let mut client_id = load_link_project(&codechat_server, &driver, &test_dir, link_css).await?;
+    let link_css = click_into_link_doc_block(&driver, link_css).await?;
+    // Measure only once TinyMCE has moved into the doc block, so that any
+    // scrolling the move causes can't pass for following the link.
+    driver
+        .query(By::Css(&link_css))
+        .desc("the link in the doc block holding TinyMCE")
+        .first()
+        .await?;
+    let unscrolled_top = scroll_top(&driver).await?;
+    open_link_from_context_menu(&driver, &link_css, MenuTrigger::Pointer, EDITABLE_LINK_MENU)
+        .await?;
+    // Following a link within the current file mustn't ask the IDE to open a
+    // file. Waiting for that also gives any scrolling time to finish.
+    assert_eq!(
+        next_unhandled_message(&codechat_server, &mut client_id, SETTLE_TIME).await,
+        None
+    );
+    // The target may have been in view to begin with, but `scrollIntoView`
+    // then scrolls it to the top, since filler follows it.
+    assert!(
+        scroll_top(&driver).await? > unscrolled_top,
+        "Following the link didn't scroll."
+    );
+    assert!(
+        is_in_view(&driver, "test-near-target").await,
+        "Following the link didn't scroll #test-near-target into view."
+    );
+    Ok(())
+}
+
+// #### Support for these tests
+//
+// How a test opens TinyMCE's context menu for a link.
+enum MenuTrigger {
+    // A right click on the link.
+    Pointer,
+    // A click beside the link, which selects the non-editable element
+    // enclosing it, then the keyboard's context menu shortcut.
+    Keyboard,
+}
+
+// The non-editable content which the Markdown tests above place in `test.md`,
+// as a stand-in for the content the cache hydrates. Text precedes the link, so
+// that a click at the content's top left lands beside the link.
+const MARKDOWN_NON_EDITABLE_LINK: &str =
+    "<div contenteditable=\"false\">See <a href=\"other.md\">Other</a></div>\n";
+
+// Where following a link should lead.
+enum LinkDestination {
+    // The Client asks the IDE to open `other.py`.
+    OtherFile,
+    // The Client scrolls the element with this id, in the current file, into
+    // view.
+    ThisFile(&'static str),
+}
+
+// How long the Client must stay silent before the tests above consider the
+// Server's re-translations of the current file finished.
+const SETTLE_TIME: Duration = Duration::from_secs(1);
+
+// How often the tests above re-check the Client while waiting for it.
+const POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+// The other file in the project `write_link_project` creates, holding a target
+// of each kind which `test.py` links to.
+const LINK_PROJECT_OTHER_PY: &str = indoc!(
+    r#"
+    # <h2 id="other-target">Other target</h2>
+    a = 1
+    # <h2 id="other-gather" data-gather="test-fragment">Other gather</h2>
+    b = 2
+    # <fragment id="other-fragment"></fragment>A fragment gathered by `test.py`.
+    c = 3
+    "#
+);
+
+// CSS selecting the plain link in the `test.py` which `write_link_project`
+// creates.
+const PLAIN_LINK_CSS: &str = "a[href='other.py']";
+
+// The labels of the items on TinyMCE's context menu for a link in non-editable
+// content: only the Client's "Open link".
+const NON_EDITABLE_LINK_MENU: &[&str] = &["Open link"];
+
+// The same, for an editable link: the link plugin's items for editing the link,
+// then the Client's "Open link".
+const EDITABLE_LINK_MENU: &[&str] = &["Link…", "Remove link", "Open link"];
+
+// The key which, held during a click on a link, follows that link.
+const FOLLOW_KEY: Key = if cfg!(target_os = "macos") {
+    Key::Command
+} else {
+    Key::Control
+};
+
+// Create a project in `test_dir` whose `test.py` contains a plain link, a link
+// to an id, and a link of each kind which the cache hydrates. Every link
+// sits near the start of `test.py`, within the first screen. So does the target
+// `test-near-target`, close enough that CodeMirror always renders it; every
+// other target in `test.py` itself follows 100 lines of filler, so that
+// following a link to one of them must scroll.
+fn write_link_project(
+    // The directory to create the project in.
+    test_dir: &Path,
+) {
+    let mut test_py = indoc!(
+        r#"
+        # Links to `other.py`: the cross-reference <xref ref="other-target"></xref>
+        # and the math $\href{other.py}{\text{Other}}$.
+        a = 1
+        # <fragment id="test-fragment"></fragment>A fragment gathered by `other.py`.
+        b = 2
+        # <fragment id="test-near-fragment"></fragment>A fragment gathered at the
+        # end of this file.
+        c = 3
+        # <h2 id="test-gather" data-gather="other-fragment test-far-fragment">Gathered</h2>
+        d = 4
+        # A link to the end of this file: the cross-reference
+        # <xref ref="test-target"></xref>.
+        e = 5
+        # A plain link to [the file other.py](other.py).
+        f = 6
+        # A link to [the target below](#test-near-target).
+        g = 7
+        # <h2 id="test-near-target">Near target</h2>
+        h = 8
+        "#
+    )
+    .to_string();
+    for i in 0..100 {
+        let _ = writeln!(test_py, "filler_{i} = {i}");
+    }
+    test_py.push_str(indoc!(
+        r#"
+        # <h2 id="test-target">Test target</h2>
+        i = 9
+        # <fragment id="test-far-fragment"></fragment>A fragment gathered at the
+        # start of this file.
+        j = 10
+        # <h2 id="test-far-gather" data-gather="test-near-fragment">Far gather</h2>
+        k = 11
+        "#
+    ));
+    // A `toc.md` makes this directory a project, so that the cache resolves ids
+    // across its files.
+    fs::write(test_dir.join("toc.md"), "Contents\n").unwrap();
+    fs::write(test_dir.join("other.py"), LINK_PROJECT_OTHER_PY).unwrap();
+    fs::write(test_dir.join("test.py"), test_py).unwrap();
+}
+
+// Show `test.md`, holding `MARKDOWN_NON_EDITABLE_LINK`, in the Client.
+async fn load_markdown_non_editable_link(
+    // The Server, through which the test plays the IDE.
+    codechat_server: &CodeChatEditorServerLog,
+    // The browser showing the Client; this selects the Client's iframe.
+    driver: &WebDriver,
+    // The directory holding `test.md`.
+    test_dir: &Path,
+) {
+    perform_loadfile(
+        codechat_server,
+        test_dir,
+        "test.md",
+        Some((MARKDOWN_NON_EDITABLE_LINK.to_string(), 0.0)),
+        false,
+        6.0,
+    )
+    .await;
+
+    // Target the iframe containing the Client.
+    select_codechat_iframe(driver).await;
+}
+
+// Find the non-editable element which `load_markdown_non_editable_link` shows.
+async fn query_markdown_non_editable(
+    // The browser, with the Client's iframe selected.
+    driver: &WebDriver,
+    // The non-editable element.
+) -> Result<WebElement, WebDriverError> {
+    driver
+        .query(By::Css(format!(
+            "{DOC_BLOCK_CSS} [contenteditable='false']"
+        )))
+        .desc("the non-editable element")
+        .first()
+        .await
+}
+
+// In a Markdown document, open the context menu for the link in
+// `MARKDOWN_NON_EDITABLE_LINK`, then follow the link.
+async fn open_markdown_non_editable_link(
+    // The Server, through which the test plays the IDE.
+    codechat_server: CodeChatEditorServerLog,
+    // The browser showing the Client.
+    driver: WebDriver,
+    // The directory holding `test.md` and the `other.md` it links to.
+    test_dir: PathBuf,
+    // How to open the context menu.
+    trigger: MenuTrigger,
+    // WebDriver's errors; failed checks panic instead.
+) -> Result<(), WebDriverError> {
+    load_markdown_non_editable_link(&codechat_server, &driver, &test_dir).await;
+    open_link_from_context_menu(
+        &driver,
+        &format!("{DOC_BLOCK_CSS} a"),
+        trigger,
+        NON_EDITABLE_LINK_MENU,
+    )
+    .await?;
+    let mut client_id = INITIAL_CLIENT_MESSAGE_ID;
+    assert_requests_file(&codechat_server, &mut client_id, &test_dir.join("other.md")).await;
+
+    Ok(())
+}
+
+// Create the project `write_link_project` describes, then show its `test.py`
+// in the Client.
+async fn load_link_project(
+    // The Server, through which the test plays the IDE.
+    codechat_server: &CodeChatEditorServerLog,
+    // The browser showing the Client; this selects the Client's iframe.
+    driver: &WebDriver,
+    // The directory in which to create the project.
+    test_dir: &Path,
+    // CSS selecting the link the test will follow.
+    link_css: &str,
+    // The id of the next message the Client sends.
+) -> Result<f64, WebDriverError> {
+    write_link_project(test_dir);
+    let test_py = canonicalize(test_dir.join("test.py")).unwrap();
+    codechat_server
+        .send_message_current_file(test_py.to_str().unwrap().to_string())
+        .await
+        .unwrap();
+
+    // The Server translates `test.py` at once, while a walk of the project
+    // brings `other.py` into the cache in the background; the content hydrated
+    // from `other.py` then arrives in re-translations of `test.py` (see `Cache
+    // population and maintenance` in
+    // [cache-spec.md](../../src/processing/cache-spec.md)). These interleave
+    // unpredictably with the Server's requests to load `test.py` and the TOC,
+    // which `perform_loadfile` expects in a fixed order, so answer requests
+    // as they come instead.
+    //
+    // The Client's page can't finish loading until the requests for `test.py`
+    // and the TOC are answered, and WebDriver waits for it to finish before
+    // entering its iframe; answer those first.
+    let mut unrequested = vec![test_py, canonicalize(test_dir.join("toc.md")).unwrap()];
+    while !unrequested.is_empty() {
+        let msg = codechat_server
+            .get_message_timeout(TIMEOUT)
+            .await
+            .unwrap_or_else(|| panic!("The Server never requested {unrequested:?}."));
+        match &msg.message {
+            EditorMessageContents::LoadFile(path, _) => {
+                codechat_server
+                    .send_result_loadfile(msg.id, None)
+                    .await
+                    .unwrap();
+                unrequested.retain(|unrequested_path| unrequested_path != path);
+            }
+            EditorMessageContents::Result(Ok(ResultOkTypes::Void)) => {}
+            _ => panic!("Unexpected message: {msg:#?}"),
+        }
+    }
+
+    // Target the iframe containing the Client.
+    select_codechat_iframe(driver).await;
+
+    // Wait for the link, then for the re-translations to end, so that none
+    // replaces the link while it's in use.
+    let mut client_id = INITIAL_CLIENT_MESSAGE_ID;
+    let deadline = Instant::now() + TIMEOUT;
+    while !driver.query(By::Css(link_css)).nowait().exists().await? {
+        assert!(
+            Instant::now() < deadline,
+            "The link {link_css} never appeared."
+        );
+        assert_eq!(
+            next_unhandled_message(codechat_server, &mut client_id, POLL_INTERVAL).await,
+            None
+        );
+    }
+    assert_eq!(
+        next_unhandled_message(codechat_server, &mut client_id, SETTLE_TIME).await,
+        None
+    );
+    Ok(client_id)
+}
+
+// Open `test.py` from the project `write_link_project` creates, click into the
+// doc block holding the link `link_css` selects, follow that link, then check
+// that it leads to `destination`.
+async fn follow_link_project_link(
+    // The Server, through which the test plays the IDE.
+    codechat_server: CodeChatEditorServerLog,
+    // The browser showing the Client.
+    driver: WebDriver,
+    // The directory in which to create the project.
+    test_dir: PathBuf,
+    // CSS selecting the link to follow.
+    link_css: &str,
+    // Where the link should lead.
+    destination: LinkDestination,
+) -> Result<(), WebDriverError> {
+    let mut client_id = load_link_project(&codechat_server, &driver, &test_dir, link_css).await?;
+    let link_css = &click_into_link_doc_block(&driver, link_css).await?;
+
+    match destination {
+        LinkDestination::OtherFile => {
+            open_link_from_context_menu(
+                &driver,
+                link_css,
+                MenuTrigger::Pointer,
+                NON_EDITABLE_LINK_MENU,
+            )
+            .await?;
+            assert_requests_file(&codechat_server, &mut client_id, &test_dir.join("other.py"))
+                .await;
+        }
+        LinkDestination::ThisFile(id) => {
+            assert!(
+                !is_in_view(&driver, id).await,
+                "#{id} is in view before following the link to it."
+            );
+            open_link_from_context_menu(
+                &driver,
+                link_css,
+                MenuTrigger::Pointer,
+                NON_EDITABLE_LINK_MENU,
+            )
+            .await?;
+            let deadline = Instant::now() + TIMEOUT;
+            while !is_in_view(&driver, id).await {
+                assert!(
+                    Instant::now() < deadline,
+                    "Following the link never scrolled #{id} into view."
+                );
+                sleep(POLL_INTERVAL).await;
+            }
+            // Following a link within the current file mustn't ask the IDE to
+            // open a file.
+            assert_eq!(
+                next_unhandled_message(&codechat_server, &mut client_id, SETTLE_TIME).await,
+                None
+            );
+        }
+    }
+
+    Ok(())
+}
+
+// Open TinyMCE's context menu for the link `link_css` selects, check that the
+// menu shows `menu_labels`, then choose "Open link".
+async fn open_link_from_context_menu(
+    // The browser, with the Client's iframe selected.
+    driver: &WebDriver,
+    // CSS selecting the link to follow.
+    link_css: &str,
+    // How to open the context menu.
+    trigger: MenuTrigger,
+    // The labels of the menu's items, in order, which must include "Open
+    // link".
+    menu_labels: &[&str],
+    // WebDriver's errors; failed checks panic instead.
+) -> Result<(), WebDriverError> {
+    let link = driver
+        .query(By::Css(link_css))
+        .desc("the link to follow")
+        .first()
+        .await?;
+    match trigger {
+        MenuTrigger::Pointer => {
+            driver
+                .action_chain()
+                .context_click_element(&link)
+                .perform()
+                .await?;
+        }
+        MenuTrigger::Keyboard => {
+            // Click the text preceding the link in the non-editable element
+            // enclosing it; the press selects that element.
+            let non_editable = link
+                .find(By::XPath("ancestor::*[@contenteditable='false'][1]"))
+                .await?;
+            click_element_top_left(driver, &non_editable).await?;
+            // macOS has no keyboard shortcut which opens a context menu, so
+            // there, send the `contextmenu` event which such a shortcut
+            // produces elsewhere. TinyMCE treats this event as the keyboard's
+            // when its `button` isn't 2 (the right button), opening the menu
+            // on the selection.
+            if cfg!(target_os = "macos") {
+                driver
+                    .execute(
+                        r#"tinymce.get(0).getBody().dispatchEvent(
+                            new MouseEvent("contextmenu", { bubbles: true, cancelable: true }),
+                        );"#,
+                        vec![],
+                    )
+                    .await?;
+            } else {
+                // Press Shift+F10. Chrome doesn't open a context menu for
+                // WebDriver's key actions, but does for a `rawKeyDown` sent
+                // through the DevTools protocol's
+                // [Input.dispatchKeyEvent](https://chromedevtools.github.io/devtools-protocol/tot/Input/#method-dispatchKeyEvent).
+                let cdp = driver.cdp();
+                for event_type in ["rawKeyDown", "keyUp"] {
+                    cdp.send_raw(
+                        "Input.dispatchKeyEvent",
+                        json!({
+                            "type": event_type,
+                            // Shift.
+                            "modifiers": 8,
+                            // F10.
+                            "windowsVirtualKeyCode": 121,
+                            "key": "F10",
+                            "code": "F10",
+                        }),
+                    )
+                    .await?;
+                }
+            }
+        }
+    }
+    let menu_items = driver
+        .query(By::Css(".tox-menu [role='menuitem']"))
+        .desc("the items of TinyMCE's context menu")
+        .all_from_selector_required()
+        .await?;
+    // An item's text includes its keyboard shortcut, if any; its label
+    // doesn't.
+    let mut labels = Vec::new();
+    for menu_item in &menu_items {
+        labels.push(
+            menu_item
+                .find(By::Css(".tox-collection__item-label"))
+                .await?
+                .text()
+                .await?,
+        );
+    }
+    assert_eq!(labels, menu_labels);
+    let open_link = labels
+        .iter()
+        .position(|label| label == "Open link")
+        .unwrap();
+    menu_items[open_link].click().await?;
+    Ok(())
+}
+
+// Find the link `link_css` selects in a doc block which doesn't hold TinyMCE.
+// Once `load_link_project` returns, nothing has focused a doc block yet, so
+// none holds TinyMCE.
+async fn query_unfocused_link(
+    // The browser, with the Client's iframe selected.
+    driver: &WebDriver,
+    // CSS selecting the link.
+    link_css: &str,
+    // The link.
+) -> Result<WebElement, WebDriverError> {
+    driver
+        .query(By::Css(format!(
+            ".CodeChat-CodeMirror .CodeChat-doc-contents:not(#TinyMCE-inst) {link_css}"
+        )))
+        .desc("the link, in a doc block not holding TinyMCE")
+        .first()
+        .await
+}
+
+// Open `test.py` from the project `write_link_project` creates, then click the
+// link `link_css` selects, in a doc block which doesn't hold TinyMCE.
+async fn click_unfocused_link(
+    // The Server, through which the test plays the IDE.
+    codechat_server: &CodeChatEditorServerLog,
+    // The browser showing the Client.
+    driver: &WebDriver,
+    // The directory in which to create the project.
+    test_dir: &Path,
+    // CSS selecting the link to click.
+    link_css: &str,
+    // The keys to hold during the click.
+    modifiers: &[Key],
+    // The id of the next message the Client sends.
+) -> Result<f64, WebDriverError> {
+    let client_id = load_link_project(codechat_server, driver, test_dir, link_css).await?;
+    let link = query_unfocused_link(driver, link_css).await?;
+    click_holding(driver, &link, modifiers).await?;
+    Ok(client_id)
+}
+
+// Click into the doc block holding the link `link_css` selects, moving TinyMCE
+// there, without following the link.
+async fn click_into_link_doc_block(
+    // The browser, with the Client's iframe selected.
+    driver: &WebDriver,
+    // CSS selecting the link.
+    link_css: &str,
+    // CSS selecting the link in the doc block, which now holds TinyMCE.
+) -> Result<String, WebDriverError> {
+    // Clicking a doc block's top left corner lands on text which precedes
+    // every link in these doc blocks, so the click focuses the doc block
+    // without following anything. Focus moves the TinyMCE editor into the doc
+    // block, replacing its contents.
+    let doc_block = driver
+        .query(By::Css(format!(
+            ".CodeChat-CodeMirror .CodeChat-doc-contents:has({link_css})"
+        )))
+        .desc("the doc block holding the link to follow")
+        .first()
+        .await?;
+    click_element_top_left(driver, &doc_block).await?;
+    Ok(format!(
+        "#TinyMCE-inst:not(.CodeChat-doc-hidden) {link_css}"
+    ))
+}
+
+// Click `element` while holding `modifiers`.
+async fn click_holding(
+    // The browser, with the Client's iframe selected.
+    driver: &WebDriver,
+    // The element to click.
+    element: &WebElement,
+    // The keys to hold during the click.
+    modifiers: &[Key],
+) -> Result<(), WebDriverError> {
+    let mut actions = driver.action_chain();
+    for modifier in modifiers {
+        actions = actions.key_down(modifier.clone());
+    }
+    actions = actions.click_element(element);
+    for modifier in modifiers.iter().rev() {
+        actions = actions.key_up(modifier.clone());
+    }
+    actions.perform().await
+}
+
+// Press Alt+Enter in the element which has the focus.
+async fn press_alt_enter(
+    // The browser, with the Client's iframe selected.
+    driver: &WebDriver,
+) -> Result<(), WebDriverError> {
+    driver
+        .action_chain()
+        .key_down(Key::Alt)
+        .key_down(Key::Enter)
+        .key_up(Key::Enter)
+        .key_up(Key::Alt)
+        .perform()
+        .await
+}
+
+// Check that clicking or focusing the link `link_css` selects moved TinyMCE
+// into the doc block holding that link without following the link.
+async fn assert_not_followed(
+    // The Server, through which the test plays the IDE.
+    codechat_server: &CodeChatEditorServerLog,
+    // The browser, with the Client's iframe selected.
+    driver: &WebDriver,
+    // The id of the next message the Client sends; updated as messages
+    // arrive.
+    client_id: &mut f64,
+    // CSS selecting the link.
+    link_css: &str,
+    // The link, now in the doc block holding TinyMCE.
+) -> Result<WebElement, WebDriverError> {
+    assert_eq!(
+        next_unhandled_message(codechat_server, client_id, SETTLE_TIME).await,
+        None
+    );
+    let link = driver
+        .query(By::Css(format!(
+            "#TinyMCE-inst:not(.CodeChat-doc-hidden) {link_css}"
+        )))
+        .desc("the link, in the doc block holding TinyMCE")
+        .first()
+        .await?;
+    let has_focus: bool = driver
+        .execute(
+            "return document.activeElement.id === 'TinyMCE-inst';",
+            Vec::new(),
+        )
+        .await?
+        .convert()?;
+    assert!(has_focus, "TinyMCE doesn't have the focus.");
+    Ok(link)
+}
+
+// Check that the cursor is in `link`.
+async fn assert_cursor_in(
+    // The browser, with the Client's iframe selected.
+    driver: &WebDriver,
+    // The link which must hold the cursor.
+    link: &WebElement,
+) -> Result<(), WebDriverError> {
+    let has_cursor: bool = driver
+        .execute(
+            "return arguments[0].contains(document.getSelection().anchorNode);",
+            vec![link.to_json()?],
+        )
+        .await?
+        .convert()?;
+    assert!(has_cursor, "The cursor isn't in the link.");
+    Ok(())
+}
+
+// Check that the Client's next request asks the IDE to open `file`.
+async fn assert_requests_file(
+    // The Server, through which the test plays the IDE.
+    codechat_server: &CodeChatEditorServerLog,
+    // The id of the next message the Client sends; updated as messages
+    // arrive.
+    client_id: &mut f64,
+    // The file the Client should request.
+    file: &Path,
+) {
+    let path = canonicalize(file).unwrap();
+    let request = next_unhandled_message(codechat_server, client_id, TIMEOUT).await;
+    assert_eq!(
+        request,
+        Some(EditorMessage {
+            id: *client_id,
+            message: EditorMessageContents::CurrentFile(
+                path.to_str().unwrap().to_string(),
+                Some(true)
+            ),
+        })
+    );
+}
+
+// Return the next message the IDE receives, handling those which need no
+// attention from the tests above:
+//
+// * A successful result, such as the Client's acknowledgement of a
+//   re-translation from the Server.
+// * A request to load a file, answered as an IDE without that file open would,
+//   so that the Server reads it from disk.
+// * The Client's report of a new cursor or scroll position, which this
+//   acknowledges.
+async fn next_unhandled_message(
+    // The Server, through which the test plays the IDE.
+    codechat_server: &CodeChatEditorServerLog,
+    // The id of the next message the Client sends; updated as messages
+    // arrive.
+    client_id: &mut f64,
+    // How long to wait for each message.
+    timeout: Duration,
+    // The message, or `None` if none arrives within `timeout`.
+) -> Option<EditorMessage> {
+    while let Some(msg) = codechat_server.get_message_timeout(timeout).await {
+        match &msg.message {
+            EditorMessageContents::Result(Ok(ResultOkTypes::Void)) => {}
+            EditorMessageContents::LoadFile(..) => {
+                codechat_server
+                    .send_result_loadfile(msg.id, None)
+                    .await
+                    .unwrap();
+            }
+            EditorMessageContents::Update(UpdateMessageContents { contents: None, .. }) => {
+                assert_eq!(msg.id, *client_id);
+                codechat_server.send_result(msg.id, None).await.unwrap();
+                *client_id += MESSAGE_ID_INCREMENT;
+            }
+            _ => return Some(msg),
+        }
+    }
+    None
+}
+
+// Report whether any of the element with the given id is visible in the
+// CodeMirror editor. CodeMirror renders only what's near its viewport, so an
+// element far from it isn't in the DOM.
+async fn is_in_view(
+    // The browser, with the Client's iframe selected.
+    driver: &WebDriver,
+    // The element's id.
+    id: &str,
+    // True if any of the element is visible.
+) -> bool {
+    driver
+        .execute(
+            &format!(
+                "const element = document.getElementById('{id}');
+                if (element === null) return false;
+                const rect = element.getBoundingClientRect();
+                const scroller = document
+                    .querySelector('.CodeChat-CodeMirror .cm-scroller')
+                    .getBoundingClientRect();
+                return rect.bottom > scroller.top && rect.top < scroller.bottom;"
+            ),
+            Vec::new(),
+        )
+        .await
+        .unwrap()
+        .convert()
+        .unwrap()
+}
+
+// Return how far, in pixels, the CodeMirror editor has scrolled from its top.
+async fn scroll_top(
+    // The browser, with the Client's iframe selected.
+    driver: &WebDriver,
+    // The scroll offset.
+) -> Result<f64, WebDriverError> {
+    driver
+        .execute(
+            "return document.querySelector('.CodeChat-CodeMirror .cm-scroller').scrollTop;",
+            Vec::new(),
+        )
+        .await?
+        .convert()
 }

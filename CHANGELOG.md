@@ -1,4 +1,5 @@
-Copyright (C) 2026 Bryan A. Jones.
+The CodeChat Editor, a word processor for software developers.<br>Copyright (C)
+2024-2026 Bryan A. Jones.
 
 This file is part of the CodeChat Editor.
 
@@ -14,7 +15,7 @@ details.
 
 You should have received a copy of the GNU General Public License along with the
 CodeChat Editor. If not, see
-[http://www.gnu.org/licenses/](http://www.gnu.org/licenses/).
+[http://www.gnu.org/licenses](http://www.gnu.org/licenses).
 
 Changelog
 =========
@@ -26,6 +27,42 @@ Changelog
   code-to-code transitions that do not change panes.
 * Split documentation activity across files into file-correct segments linked
   by a shared activity episode, without collecting raw paths or open-tab lists.
+
+Version 0.3.2 -- 2026-Nov-09
+----------------------------
+
+* Changed `<xref>` to support optional content.
+* Close an unclosed tag, comment, or declaration at the end of its doc block,
+  instead of letting it hide or move later doc blocks.
+* Report an error instead of crashing when an unclosed code block hides later
+  doc blocks, and instead of erasing text when an unclosed tag hides the text
+  after it. The Client shows this error in a toast and keeps showing the last
+  text which translated, read-only until the error is fixed.
+* Keep anything inside a `<fragment>`, such as the text after a missing
+  `</fragment>`, instead of erasing it on the next save.
+* Fix retranslations of math in gather elements.
+
+Version 0.3.2 -- 2026-Oct-31
+----------------------------
+
+* Fix math formula retranslations.
+* Add missing copyright notices, update copyright notices.
+* Correct namespace used for HTML generation.
+
+Version 0.3.1 -- 2026-Oct-21
+----------------------------
+
+* Support navigation of links in gather elements, fragments, and cross
+  references.
+* Clicking on a link activates the TinyMCE editor when the link's doc block is
+  pure HTML, instead of navigating to the link.
+* Improved HTML to Markdown conversion.
+
+Version 0.3.0 -- 2026-Oct-09
+----------------------------
+
+* Full cache implementation -- cache scans all files in project and watches for
+  changes.
 
 Version 0.2.6-beta1 -- 2026-Sep-22
 ----------------------------------

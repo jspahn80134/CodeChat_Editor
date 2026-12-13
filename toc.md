@@ -35,7 +35,8 @@ Implementation
     * [Capture events schema](server/scripts/capture_events_schema.sql)
   * [ide.rs](server/src/ide.rs)
     * [vscode.rs](server/src/ide/vscode.rs)
-  * [translation.rs](server/src/translation.rs)
+  * <xref ref=cc-54Fu37JlfD></xref>
+  * <xref ref=cc-NA_6trJrnu></xref>
   * [processing.rs](server/src/processing.rs)
     * [Cache spec](server/src/processing/cache-spec.md)
     * [cache.rs](server/src/processing/cache.rs)
@@ -103,12 +104,12 @@ Implementation
     * [cli.rs](extensions/standalone/tests/cli.rs)
     * [Cargo.toml](extensions/standalone/Cargo.toml)
 * Development tools
-  * [CLAUDE.md](CLAUDE.md)
+  * [AGENTS.md](AGENTS.md)
   * Builder
     * [builder/Cargo.toml](builder/Cargo.toml)
     * [builder/src/main.rs](builder/src/main.rs)
-    * [server/bt](server/bt) - shortcut to run the build tool
-    * [server/bt.ps1](server/bt.ps1) - PowerShell shortcut to run the build tool
+    * [bt](bt) - shortcut to run the build tool
+    * [bt.ps1](bt.ps1) - PowerShell shortcut to run the build tool
   * Continuous integration
     * [check.yml](.github/workflows/check.yml)
     * [release.yml](.github/workflows/release.yml)
@@ -139,7 +140,9 @@ Implementation
   * Misc
     * [Cargo.toml](Cargo.toml) - workspace manifest
     * [config.toml](.cargo/config.toml) - for Rust code coverage
+    * [nextest.toml](.config/nextest.toml)
     * [dist-workspace.toml](dist-workspace.toml) - cargo-dist configuration
+    * [.ignore](.ignore) - show hidden directories to the CodeChat Editor
 
 Misc
 ====

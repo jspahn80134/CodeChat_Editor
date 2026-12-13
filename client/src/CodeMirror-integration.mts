@@ -1,4 +1,5 @@
-// Copyright (C) 2026 Bryan A. Jones.
+// The CodeChat Editor, a word processor for software developers.<br>Copyright
+// (C) 2024-2026 Bryan A. Jones.
 //
 // This file is part of the CodeChat Editor. The CodeChat Editor is free
 // software: you can redistribute it and/or modify it under the terms of the GNU
@@ -62,6 +63,7 @@ import {
 } from "@codemirror/view";
 import {
     ChangeDesc,
+    Compartment,
     EditorState,
     Extension,
     Prec,
@@ -78,6 +80,7 @@ import type { Editor, EditorEvent, Events } from "tinymce";
 
 // ### Local
 import {
+    getIsReadOnly,
     setIsDirty,
     startAutoUpdateTimer,
     saveSelection,
@@ -85,6 +88,8 @@ import {
     tinymceInstance,
     tinymce,
     init,
+    followLink,
+    isLeftToBrowser,
 } from "./CodeChatEditor.mjs";
 import {
     CodeChatForWeb,
@@ -147,6 +152,9 @@ const exceptionSink = EditorView.exceptionSink.of((exception) => {
 const TINYMCE_INST = "TinyMCE-inst";
 const CODECHAT_DOC_HIDDEN = "CodeChat-doc-hidden";
 
+// Holds the `readOnly` facet, so that `setCodeMirrorReadOnly` can change it.
+const readOnlyCompartment = new Compartment();
+
 // Doc blocks in CodeMirror
 // ------------------------
 //
@@ -160,7 +168,7 @@ const CODECHAT_DOC_HIDDEN = "CodeChat-doc-hidden";
 // [StateField](https://codemirror.net/docs/ref/#state.StateField^define): the
 // state required to store all doc blocks. Conveniently, a
 // [DecorationSet](https://codemirror.net/docs/ref/#view.DecorationSet) is a
-// [RangeSet](https://codemirror.net/docs/ref/#state.RangeSet)<[Decoration](https://codemirror.net/docs/ref/#view.Decoration)\>,
+// [RangeSet](https://codemirror.net/docs/ref/#state.RangeSet)\<[Decoration](https://codemirror.net/docs/ref/#view.Decoration)\>,
 // each element of which contains the required range and the needed HTML in the
 // Decoration -- all the required state. Making it a DecorationSet provides an
 // easy way to store all doc blocks.
@@ -703,16 +711,22 @@ const getContents = (element: Element): [HTMLDivElement, boolean] => {
 };
 
 // Allow only spaces and delete/backspaces when editing the indent of a doc
-// block. This is registered (see `DocBlockPlugin`'s `focusin` handler below) as
-// a `beforeinput` listener on a doc block's indent div. It's defined here, as a
-// single stable function reference, rather than as an inline arrow function
-// created inside the `focusin` handler: `addEventListener` only skips re-adding
-// a listener that's reference-equal to one already registered on the same
-// target, and `focusin` can fire repeatedly on the same (unchanged, and
-// therefore DOM-preserving -- see `DocBlockWidget.eq`) indent div, e.g. by
-// blurring then refocusing it. A fresh arrow function per `focusin` call would
-// defeat that dedup and accumulate listeners.
+// block, and nothing in a read-only Client, since neither CodeMirror nor
+// TinyMCE manages the indent. This is registered (see `DocBlockPlugin`'s
+// `focusin` handler below) as a `beforeinput` listener on a doc block's indent
+// div. It's defined here, as a single stable function reference, rather than
+// as an inline arrow function created inside the `focusin` handler:
+// `addEventListener` only skips re-adding a listener that's reference-equal to
+// one already registered on the same target, and `focusin` can fire repeatedly
+// on the same (unchanged, and therefore DOM-preserving -- see
+// `DocBlockWidget.eq`) indent div, e.g. by blurring then refocusing it. A fresh
+// arrow function per `focusin` call would defeat that dedup and accumulate
+// listeners.
 const onIndentBeforeinput = (event: InputEvent) => {
+    if (getIsReadOnly()) {
+        event.preventDefault();
+        return;
+    }
     // Only modify the behavior of inserts.
     if (event.data) {
         // Block any insert that's not an insert of spaces. TODO: need to
@@ -832,6 +846,112 @@ const onDirty = (
             () => (currentView.scrollDOM.scrollTop = currentScrollTop),
         );
     });
+};
+
+// Links in doc blocks
+// -------------------
+//
+// In the doc block holding TinyMCE, a plain click or tap on a link places the
+// cursor there, while a Ctrl+click (Cmd+click on macOS, where Ctrl+click opens
+// the context menu) follows it. The handlers below give links in every other
+// doc block the same behavior; otherwise, the browser follows a link on a plain
+// click and opens it in a new tab on a Ctrl+click. See `Link navigation` in
+// [implementation.md](../../docs/implementation.md).
+//
+// `codeMirrorLoad` adds these handlers to the element enclosing CodeMirror,
+// since `DocBlockWidget.ignoreEvent` hides mouse events in a doc block from the
+// handlers `DocBlockPlugin` defines.
+//
+// Return the link enclosing `target` if that link sits in a doc block which
+// doesn't hold TinyMCE.
+const linkOutsideTinymce = (
+    // The target of a mouse event.
+    target: EventTarget | null,
+    // The link, or `null` if there's none.
+): HTMLAnchorElement | null => {
+    const link = target instanceof Element ? target.closest("a[href]") : null;
+    return link instanceof HTMLAnchorElement &&
+        link.closest(`.CodeChat-doc-contents:not(#${TINYMCE_INST})`) !== null
+        ? link
+        : null;
+};
+
+// In the doc block holding TinyMCE, the Client follows a clicked link when
+// `tinymce.util.VK.metaKeyPressed` accepts the click (see `Following links` in
+// [tinymce-config.mts](tinymce-config.mts)), so `isFollowClick` repeats that
+// test: TinyMCE loads only once a doc block gains the focus, too late for a
+// click which arrives first. On macOS and iOS, which TinyMCE recognizes from
+// the user agent much as below, the test requires Cmd; elsewhere, it requires
+// Ctrl without Alt, since AltGr, which types characters on many Windows
+// keyboard layouts, reports both.
+const isMacOsOrIos = /iphone|ipad|mac os x/.test(
+    navigator.userAgent.toLowerCase(),
+);
+
+const isFollowClick = (
+    // A mouse event on a link.
+    event: MouseEvent,
+    // True if the event asks to follow the link.
+): boolean => (isMacOsOrIos ? event.metaKey : event.ctrlKey && !event.altKey);
+
+// Chromium gives a pressed link the focus, and the `focusin` handler in
+// `DocBlockPlugin` then moves TinyMCE into the link's doc block. However,
+// Chromium leaves the cursor where it was when the pressed link isn't editable,
+// so a plain press places the cursor where the press landed, for that handler
+// to carry into TinyMCE. A Ctrl+press leaves the focus, and therefore TinyMCE,
+// where it is, so that the link is still in place when its click arrives.
+const onDocBlockLinkMousedown = (
+    // A press anywhere in CodeMirror.
+    event: MouseEvent,
+) => {
+    const link = linkOutsideTinymce(event.target);
+    if (link === null || event.button !== 0) {
+        return;
+    }
+    if (isFollowClick(event)) {
+        event.preventDefault();
+        return;
+    }
+    // Chromium added the standard `caretPositionFromPoint` only in version 128;
+    // older browsers provide only the non-standard `caretRangeFromPoint`.
+    const selection = window.getSelection();
+    if (typeof document.caretPositionFromPoint === "function") {
+        const caret = document.caretPositionFromPoint(
+            event.clientX,
+            event.clientY,
+        );
+        if (caret !== null) {
+            selection?.collapse(caret.offsetNode, caret.offset);
+        }
+    } else {
+        const caret = document.caretRangeFromPoint(
+            event.clientX,
+            event.clientY,
+        );
+        if (caret !== null) {
+            selection?.collapse(caret.startContainer, caret.startOffset);
+        }
+    }
+};
+
+// A plain click which arrives before TinyMCE has replaced the pressed link,
+// such as a tap's, lands on that link; cancel it. A Ctrl+click lands on the
+// link, which its press left in place; follow it, unless that's left to the
+// browser.
+const onDocBlockLinkClick = (
+    // A click anywhere in CodeMirror.
+    event: MouseEvent,
+) => {
+    const link = linkOutsideTinymce(event.target);
+    if (link === null) {
+        return;
+    }
+    if (!isFollowClick(event)) {
+        event.preventDefault();
+    } else if (!isLeftToBrowser(link)) {
+        event.preventDefault();
+        followLink(link);
+    }
 };
 
 // Keyboard navigation between code and doc blocks
@@ -1195,10 +1315,13 @@ export const DocBlockPlugin = ViewPlugin.fromClass(
                 );
                 indentDiv.addEventListener("input", onIndentInput);
 
-                // If the target is in the indent, not the contents, then the
-                // following code isn't needed.
+                // The focus lands on the contents div or on a focusable element
+                // inside it, such as a link, which Chromium focuses when
+                // pressed (see `onDocBlockLinkMousedown`), or typeset math,
+                // which MathJax's menu makes focusable. If the target is in the
+                // indent instead, then the following code isn't needed.
                 if (
-                    !(eventTarget instanceof HTMLDivElement) ||
+                    !(eventTarget instanceof Element) ||
                     eventTarget.closest(".CodeChat-doc-contents") === null
                 ) {
                     return false;
@@ -1209,10 +1332,26 @@ export const DocBlockPlugin = ViewPlugin.fromClass(
                 startAutoUpdateTimer();
 
                 // See if this is already a TinyMCE instance; if not, move it
-                // here.
-                if (isTinymce) {
+                // here. Moving TinyMCE rebuilds the contents, so focus on
+                // embedded interactive content, such as an iframe or a
+                // `<summary>`, must leave TinyMCE where it is.
+                if (
+                    isTinymce ||
+                    eventTarget.closest("iframe, summary") !== null
+                ) {
                     // Nothing to do.
                 } else {
+                    // Focus which reaches an element inside the contents from
+                    // the keyboard, such as a link reached with the Tab key,
+                    // leaves the selection where it was, perhaps in another doc
+                    // block; place the cursor at that element's start instead.
+                    const selection = window.getSelection();
+                    if (
+                        eventTarget !== contentsDiv &&
+                        !contentsDiv.contains(selection?.anchorNode ?? null)
+                    ) {
+                        selection?.collapse(eventTarget, 0);
+                    }
                     // Wait until the focus event completes; this causes the
                     // cursor position (the selection) to be set in the
                     // contenteditable div. Then, save that location.
@@ -1664,6 +1803,8 @@ export const codeMirrorLoad = async (
                 break;
 
             default:
+                // Load an arbitrary parser, since `parser` is required when
+                // creating the editor.
                 parser = (
                     await import("@codemirror/lang-javascript")
                 ).javascript();
@@ -1696,6 +1837,9 @@ export const codeMirrorLoad = async (
                     }),
                     exceptionSink,
                     autosaveExtension,
+                    readOnlyCompartment.of(
+                        EditorState.readOnly.of(getIsReadOnly()),
+                    ),
                     // Make tab an indent per the
                     // [docs](https://codemirror.net/examples/tab/). TODO:
                     // document a way to escape the tab key per the same docs.
@@ -1722,6 +1866,8 @@ export const codeMirrorLoad = async (
         );
         const codechatDiv = codechatBody.childNodes[0];
         assert(codechatDiv instanceof HTMLDivElement);
+        codechatDiv.addEventListener("mousedown", onDocBlockLinkMousedown);
+        codechatDiv.addEventListener("click", onDocBlockLinkClick);
         currentView = new EditorView({
             parent: codechatDiv,
             state,
@@ -1847,6 +1993,18 @@ export const scrollToLine = (
         });
     }
 };
+
+// Make the code blocks read-only or editable. CodeMirror then ignores input and
+// disables its editing commands, but still moves the cursor.
+export const setCodeMirrorReadOnly = (
+    // True to make the code blocks read-only.
+    readOnly: boolean,
+) =>
+    currentView?.dispatch({
+        effects: readOnlyCompartment.reconfigure(
+            EditorState.readOnly.of(readOnly),
+        ),
+    });
 
 // Apply a `StringDiff` to the before string to produce the after string.
 export const applyDiffStr = (before: string, diffs: StringDiff[]) => {

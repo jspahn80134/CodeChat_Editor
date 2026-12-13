@@ -1,4 +1,5 @@
-// Copyright (C) 2026 Bryan A. Jones.
+// The CodeChat Editor, a word processor for software developers.<br>Copyright
+// (C) 2024-2026 Bryan A. Jones.
 //
 // This file is part of the CodeChat Editor. The CodeChat Editor is free
 // software: you can redistribute it and/or modify it under the terms of the GNU
@@ -447,7 +448,7 @@ fn processing_task(
         let (watcher_tx, mut watcher_rx) = mpsc::channel(10);
         // Watch this file. Use the debouncer, to avoid multiple notifications
         // for the same file. This approach returns a result of either a working
-        // debouncer or any errors that occurred. The debouncer's scope needs
+        // debouncer or any errors that occurred. The debouncer's scope needs to
         // live as long as this connection does; dropping it early means losing
         // file change notifications.
         let Ok(mut debounced_watcher) = new_debouncer(
@@ -710,6 +711,7 @@ fn processing_task(
                         EditorMessageContents::OpenUrl(_) |
                         EditorMessageContents::Capture(_) |
                         EditorMessageContents::ClientHtml(_) |
+                        EditorMessageContents::UpdateToc(_) |
                         EditorMessageContents::RequestClose => {
                             let err = ResultErrTypes::ClientIllegalMessage;
                             error!("{err:?}");
@@ -786,8 +788,8 @@ mod tests {
     };
     use code_chat_editor::{
         processing::{
-            CodeChatForWeb, CodeMirror, CodeMirrorDiffable, SourceFileMetadata,
-            source_to_codechat_for_web,
+            CodeChatForWeb, CodeMirror, CodeMirrorDiff, CodeMirrorDiffable, SourceFileMetadata,
+            StringDiff, source_to_codechat_for_web,
         },
         webserver::{
             EditorMessage, EditorMessageContents, INITIAL_CLIENT_MESSAGE_ID,
@@ -1157,7 +1159,9 @@ mod tests {
         let mut s = fs::read_to_string(&file_path).unwrap();
         assert_eq!(s, "testing()");
 
-        // 8. Change this file and verify that this produces an update.
+        // 8. Change this file and verify that this produces an update. Since
+        //    the Client has the file's full text, this is a diff against the
+        //    contents and version it sent in step 7.
         //
         // Message ids: IDE - 1->2, Server - 3, Client - 7.
         s.push_str("123");
@@ -1187,9 +1191,14 @@ mod tests {
                         metadata: SourceFileMetadata {
                             mode: "python".to_string(),
                         },
-                        source: CodeMirrorDiffable::Plain(CodeMirror {
-                            doc: "testing()123".to_string(),
+                        source: CodeMirrorDiffable::Diff(CodeMirrorDiff {
+                            doc: vec![StringDiff {
+                                from: 0,
+                                to: Some(9),
+                                insert: "testing()123".to_string(),
+                            }],
                             doc_blocks: vec![],
+                            version: 2.0,
                         }),
                         version: msg.1.contents.as_ref().unwrap().version,
                     }),

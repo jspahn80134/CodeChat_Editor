@@ -1,4 +1,5 @@
-// Copyright (C) 2026 Bryan A. Jones.
+// The CodeChat Editor, a word processor for software developers.<br>Copyright
+// (C) 2024-2026 Bryan A. Jones.
 //
 // This file is part of the CodeChat Editor. The CodeChat Editor is free
 // software: you can redistribute it and/or modify it under the terms of the GNU
@@ -20,12 +21,12 @@
 use std::{
     env,
     fs::{self, File},
-    io::{Error, Read},
+    io::Read,
     net::SocketAddr,
     path::{self, Path, PathBuf},
     sync::LazyLock,
-    thread::{self, JoinHandle},
-    time::{Duration, SystemTime},
+    thread,
+    time::Duration,
 };
 
 use assert_fs::TempDir;
@@ -39,8 +40,7 @@ use pretty_assertions::assert_eq;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
-    select,
-    time::sleep,
+    time::{sleep, timeout},
 };
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async,
@@ -54,12 +54,12 @@ use crate::webserver::{
 use crate::{
     ide::vscode::VscodeRoutes,
     translation::{EolType, find_eol_type},
-    webserver::{LifecycleRoutes, main, test_root_path},
+    webserver::{init_server, setup_server, test_root_path},
 };
 use crate::{
     processing::{
         CodeChatForWeb, CodeMirror, CodeMirrorDiff, CodeMirrorDiffable, CodeMirrorDocBlock,
-        CodeMirrorDocBlockTransaction, SourceFileMetadata, StringDiff,
+        CodeMirrorDocBlockTransaction, CodeMirrorDocBlockUpdate, SourceFileMetadata, StringDiff,
     },
     webserver::{ResultOkTypes, UpdateMessageContents, drop_leading_slash},
 };
@@ -70,25 +70,29 @@ use test_utils::{
 
 // Globals
 // -------
-// Run a single webserver for all tests.
-static WEBSERVER_HANDLE: LazyLock<JoinHandle<Result<(), Error>>> = LazyLock::new(|| {
+//
+// Start a webserver shared by all tests in this process; this is the port it
+// listens on. Bind to an OS-assigned port, so these tests don't collide with
+// anything else holding a fixed port (a running CodeChat Editor, or another
+// test process under `cargo nextest`). The port is bound before this returns,
+// so the OS queues connections until the server begins accepting them; tests
+// needn't wait for it to start.
+static IP_PORT: LazyLock<u16> = LazyLock::new(|| {
+    init_server(&test_root_path(), log::LevelFilter::Debug).unwrap();
+    let (server, app_state) = setup_server(
+        // A port of 0 requests the OS to assign an open port.
+        &SocketAddr::new("127.0.0.1".parse().unwrap(), 0),
+        None,
+        VscodeRoutes,
+    )
+    .expect("Unable to start the test webserver.");
     thread::spawn(|| {
-        main(
-            &test_root_path(),
-            &SocketAddr::new("127.0.0.1".parse().unwrap(), IP_PORT),
-            None,
-            log::LevelFilter::Debug,
-            (VscodeRoutes, LifecycleRoutes),
-        )
-    })
+        actix_web::rt::System::new()
+            .block_on(server)
+            .expect("The test webserver failed.");
+    });
+    *app_state.port.lock().unwrap()
 });
-
-// Constants
-// ---------
-/// The default port on which the server listens for incoming connections.
-pub const IP_PORT: u16 = 8080;
-/// Allow slower CI runners enough time to start the shared test webserver.
-const WEBSERVER_START_TIMEOUT: Duration = Duration::from_secs(6);
 
 // Support functions
 // -----------------
@@ -107,23 +111,29 @@ async fn send_message<S: AsyncRead + AsyncWrite + Unpin>(
 
 /// Read a message from a websocket.
 async fn read_message<S: AsyncRead + AsyncWrite + Unpin>(
+    // The websocket to read from.
     ws_stream: &mut WebSocketStream<S>,
+    // The message read.
 ) -> EditorMessage {
-    let now = SystemTime::now();
-    let msg_txt = loop {
-        let msg = select! {
-            data = ws_stream.next() => data.unwrap().unwrap(),
-            () = sleep(Duration::from_secs(6).checked_sub(now.elapsed().unwrap()).unwrap()) => panic!("Timeout waiting for message")
-        };
-        match msg {
-            Message::Close(_) => panic!("Unexpected close message."),
-            Message::Ping(_) => ws_stream.send(Message::Pong(vec![].into())).await.unwrap(),
-            Message::Pong(_) => panic!("Unexpected pong message."),
-            Message::Text(txt) => break txt,
-            Message::Binary(_) => panic!("Unexpected binary message."),
-            Message::Frame(_) => panic!("Unexpected frame message."),
+    let msg_txt = timeout(Duration::from_secs(6), async {
+        loop {
+            let msg = ws_stream
+                .next()
+                .await
+                .expect("The websocket ended without a close message.")
+                .unwrap_or_else(|err| panic!("Unable to read from the websocket: {err}"));
+            match msg {
+                Message::Close(_) => panic!("Unexpected close message."),
+                Message::Ping(data) => ws_stream.send(Message::Pong(data)).await.unwrap(),
+                Message::Pong(_) => panic!("Unexpected pong message."),
+                Message::Text(txt) => break txt,
+                Message::Binary(_) => panic!("Unexpected binary message."),
+                Message::Frame(_) => panic!("Unexpected frame message."),
+            }
         }
-    };
+    })
+    .await
+    .expect("Timeout waiting for message");
     serde_json::from_str(&msg_txt)
         .unwrap_or_else(|_| panic!("Unable to convert '{msg_txt}' to JSON."))
 }
@@ -131,10 +141,13 @@ async fn read_message<S: AsyncRead + AsyncWrite + Unpin>(
 type WebSocketStreamTcp = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 async fn connect_async_server(prefix: &str, connection_id: &str) -> WebSocketStreamTcp {
-    connect_async(format!("ws://127.0.0.1:{IP_PORT}{prefix}/{connection_id}"))
-        .await
-        .expect("Failed to connect")
-        .0
+    connect_async(format!(
+        "ws://127.0.0.1:{}{prefix}/{connection_id}",
+        *IP_PORT
+    ))
+    .await
+    .expect("Failed to connect")
+    .0
 }
 
 async fn connect_async_ide(connection_id: &str) -> WebSocketStreamTcp {
@@ -201,22 +214,6 @@ async fn prep_test_core(
 ) -> (TempDir, PathBuf, WebSocketStreamTcp, WebSocketStreamTcp) {
     configure_testing_logger();
     let (temp_dir, test_dir) = prep_test_dir_impl(test_full_name);
-    // Ensure the webserver is running.
-    let _ = &*WEBSERVER_HANDLE;
-    let now = SystemTime::now();
-    let mut started = false;
-    while now.elapsed().unwrap() < WEBSERVER_START_TIMEOUT {
-        if minreq::get(format!("http://127.0.0.1:{IP_PORT}/ping"))
-            .send()
-            .is_ok_and(|response| response.as_bytes() == b"pong")
-        {
-            started = true;
-            break;
-        }
-        sleep(Duration::from_millis(10)).await;
-    }
-
-    assert!(started, "Webserver failed to start.");
 
     // Connect to the VSCode IDE websocket.
     let ws_ide = connect_async_ide(connection_id).await;
@@ -225,8 +222,8 @@ async fn prep_test_core(
     (temp_dir, test_dir, ws_ide, ws_client)
 }
 
-/// This calls `prep_test_core` with the current function name. It must be a macro,
-/// so that it's called with the test function's name; calling it inside
+/// This calls `prep_test_core` with the current function name. It must be a
+/// macro, so that it's called with the test function's name; calling it inside
 /// `prep_test_core` would give the wrong name.
 macro_rules! prep_test {
     ($connection_id: ident) => {{
@@ -246,7 +243,8 @@ async fn test_vscode_ide_websocket1() {
 
     // Start a second connection; verify that it fails.
     let err = connect_async(format!(
-        "ws://127.0.0.1:{IP_PORT}/vsc/ws-ide/{connection_id}",
+        "ws://127.0.0.1:{}/vsc/ws-ide/{connection_id}",
+        *IP_PORT,
     ))
     .await
     .expect_err("Should fail to connect");
@@ -344,7 +342,8 @@ async fn test_vscode_ide_websocket3() {
     let join_handle = thread::spawn(move || {
         assert_eq!(
             minreq::get(format!(
-                "http://localhost:{IP_PORT}/vsc/fs/{connection_id}/{file_path_str_thread}",
+                "http://localhost:{}/vsc/fs/{connection_id}/{file_path_str_thread}",
+                *IP_PORT,
             ))
             .send()
             .unwrap()
@@ -407,7 +406,8 @@ async fn test_vscode_ide_websocket3a() {
     let join_handle = thread::spawn(move || {
         assert_eq!(
             minreq::get(format!(
-                "http://localhost:{IP_PORT}/vsc/fs/{connection_id}/{file_path_str_thread}",
+                "http://localhost:{}/vsc/fs/{connection_id}/{file_path_str_thread}",
+                *IP_PORT,
             ))
             .send()
             .unwrap()
@@ -501,7 +501,8 @@ async fn test_vscode_ide_websocket8() {
     let join_handle = thread::spawn(move || {
         assert_eq!(
             minreq::get(format!(
-                "http://localhost:{IP_PORT}/vsc/fs/{connection_id}/{}",
+                "http://localhost:{}/vsc/fs/{connection_id}/{}",
+                *IP_PORT,
                 drop_leading_slash(&file_path_thread.to_slash().unwrap())
             ))
             .send()
@@ -610,7 +611,8 @@ async fn test_vscode_ide_websocket7() {
             id: INITIAL_CLIENT_MESSAGE_ID,
             message: EditorMessageContents::CurrentFile(
                 format!(
-                    "http://localhost:{IP_PORT}/vsc/fs/{connection_id}/{}",
+                    "http://localhost:{}/vsc/fs/{connection_id}/{}",
+                    *IP_PORT,
                     file_path.to_slash().unwrap(),
                 ),
                 None,
@@ -802,6 +804,312 @@ async fn test_vscode_ide_websocket7() {
     temp_dir.close().unwrap();
 }
 
+/// Send an `Update` message from the IDE containing the given source code.
+async fn send_ide_update<S: AsyncRead + AsyncWrite + Unpin>(
+    // The websocket to send this on.
+    ws_ide: &mut WebSocketStream<S>,
+    // The id of this message.
+    id: f64,
+    // The file this message updates.
+    file_path: &str,
+    // The source code.
+    doc: &str,
+    // The version of this source code.
+    version: f64,
+) {
+    send_message(
+        ws_ide,
+        &EditorMessage {
+            id,
+            message: EditorMessageContents::Update(UpdateMessageContents {
+                file_path: file_path.to_string(),
+                cursor_position: None,
+                scroll_position: None,
+                is_re_translation: false,
+                contents: Some(CodeChatForWeb {
+                    metadata: SourceFileMetadata {
+                        mode: "python".to_string(),
+                    },
+                    source: CodeMirrorDiffable::Plain(CodeMirror {
+                        doc: doc.to_string(),
+                        doc_blocks: vec![],
+                    }),
+                    version,
+                }),
+            }),
+        },
+    )
+    .await;
+}
+
+/// Send the Client's edit of a Python file which replaces it with a single doc
+/// block containing "edited".
+async fn send_client_edit<S: AsyncRead + AsyncWrite + Unpin>(
+    // The websocket to send this on.
+    ws_client: &mut WebSocketStream<S>,
+    // The id of this message.
+    id: f64,
+    // The file this message updates.
+    file_path: &str,
+    // The version of the edited file.
+    version: f64,
+) {
+    send_message(
+        ws_client,
+        &EditorMessage {
+            id,
+            message: EditorMessageContents::Update(UpdateMessageContents {
+                file_path: file_path.to_string(),
+                cursor_position: None,
+                scroll_position: None,
+                is_re_translation: false,
+                contents: Some(CodeChatForWeb {
+                    metadata: SourceFileMetadata {
+                        mode: "python".to_string(),
+                    },
+                    source: CodeMirrorDiffable::Plain(CodeMirror {
+                        doc: "\n".to_string(),
+                        doc_blocks: vec![CodeMirrorDocBlock {
+                            from: 0,
+                            to: 1,
+                            indent: String::new(),
+                            delimiter: "#".to_string(),
+                            contents: "<p>edited".to_string(),
+                        }],
+                    }),
+                    version,
+                }),
+            }),
+        },
+    )
+    .await;
+}
+
+/// Send a success response on one websocket, then check that the Server
+/// forwards it to the other.
+async fn send_and_check_result<S: AsyncRead + AsyncWrite + Unpin>(
+    // The websocket which sends the response.
+    ws_from: &mut WebSocketStream<S>,
+    // The websocket which receives the response.
+    ws_to: &mut WebSocketStream<S>,
+    // The id of the message this responds to.
+    id: f64,
+) {
+    let result = EditorMessage {
+        id,
+        message: EditorMessageContents::Result(Ok(ResultOkTypes::Void)),
+    };
+    send_message(ws_from, &result).await;
+    assert_eq!(read_message(ws_to).await, result);
+}
+
+/// Verify that source from the IDE which can't be translated produces one error
+/// for the Client and leaves it on the last source which could be: the next
+/// update which translates is a diff against that source, and an edit from the
+/// Client doesn't replace the IDE's newer source.
+#[actix_web::test]
+async fn test_vscode_ide_websocket13() {
+    let connection_id = "test-connection-id13";
+    let (temp_dir, test_dir, mut ws_ide, mut ws_client) = prep_test!(connection_id).await;
+    open_client(&mut ws_ide).await;
+
+    // A lexer directive naming an unknown lexer can't be translated. Obscure
+    // this, so that this file can be successfully lexed by the CodeChat Editor.
+    let untranslatable = concat!("# CodeChat Editor ", "lexer: nope\ncode\n# most");
+    let translation_error = "unknown lexer nope".to_string();
+
+    // Set the current file, so subsequent `Update` messages can be translated.
+    let file_path = test_dir.join("test.py");
+    let file_path_str = file_path.to_str().unwrap().to_string();
+    send_message(
+        &mut ws_client,
+        &EditorMessage {
+            id: INITIAL_CLIENT_MESSAGE_ID,
+            message: EditorMessageContents::CurrentFile(
+                format!(
+                    "http://localhost:{}/vsc/fs/{connection_id}/{}",
+                    *IP_PORT,
+                    file_path.to_slash().unwrap(),
+                ),
+                None,
+            ),
+        },
+    )
+    .await;
+    let em = read_message(&mut ws_ide).await;
+    cast!(
+        em.message,
+        EditorMessageContents::CurrentFile,
+        file_name,
+        is_text
+    );
+    send_and_check_result(&mut ws_ide, &mut ws_client, INITIAL_CLIENT_MESSAGE_ID).await;
+
+    // Give the Client its first translation.
+    let mut ide_id = INITIAL_IDE_MESSAGE_ID;
+    send_ide_update(&mut ws_ide, ide_id, &file_path_str, "# more", 0.0).await;
+    let em = read_message(&mut ws_client).await;
+    cast!(em.message, EditorMessageContents::Update);
+    send_and_check_result(&mut ws_client, &mut ws_ide, ide_id).await;
+
+    // The Client, but not the IDE, learns of an update which can't be
+    // translated.
+    let ide_success = |id| EditorMessage {
+        id,
+        message: EditorMessageContents::Result(Ok(ResultOkTypes::Void)),
+    };
+    let client_error = |id| EditorMessage {
+        id,
+        message: EditorMessageContents::Result(Err(ResultErrTypes::CannotTranslateSource(
+            translation_error.clone(),
+        ))),
+    };
+    ide_id += MESSAGE_ID_INCREMENT;
+    send_ide_update(&mut ws_ide, ide_id, &file_path_str, untranslatable, 1.0).await;
+    assert_eq!(read_message(&mut ws_ide).await, ide_success(ide_id));
+    assert_eq!(read_message(&mut ws_client).await, client_error(ide_id));
+
+    // The same error isn't reported to the Client again. If it were, then the
+    // next read from `ws_client` below would fail, since it would return this
+    // error.
+    ide_id += MESSAGE_ID_INCREMENT;
+    send_ide_update(&mut ws_ide, ide_id, &file_path_str, untranslatable, 1.5).await;
+    assert_eq!(read_message(&mut ws_ide).await, ide_success(ide_id));
+
+    // The next update which translates is a diff against the Client's version.
+    ide_id += MESSAGE_ID_INCREMENT;
+    send_ide_update(
+        &mut ws_ide,
+        ide_id,
+        &file_path_str,
+        "# more\ncode\n# most",
+        2.0,
+    )
+    .await;
+    assert_eq!(
+        read_message(&mut ws_client).await,
+        EditorMessage {
+            id: ide_id,
+            message: EditorMessageContents::Update(UpdateMessageContents {
+                file_path: file_path_str.clone(),
+                cursor_position: None,
+                scroll_position: None,
+                is_re_translation: false,
+                contents: Some(CodeChatForWeb {
+                    metadata: SourceFileMetadata {
+                        mode: "python".to_string(),
+                    },
+                    source: CodeMirrorDiffable::Diff(CodeMirrorDiff {
+                        doc: vec![StringDiff {
+                            from: 1,
+                            to: None,
+                            insert: "code\n\n".to_string()
+                        }],
+                        doc_blocks: vec![CodeMirrorDocBlockTransaction::Add(CodeMirrorDocBlock {
+                            from: 6,
+                            to: 7,
+                            indent: String::new(),
+                            delimiter: "#".to_string(),
+                            contents: "<p>most".to_string(),
+                        })],
+                        version: 0.0,
+                    }),
+                    version: 2.0,
+                }),
+            }),
+        }
+    );
+    send_and_check_result(&mut ws_client, &mut ws_ide, ide_id).await;
+
+    // Fail again, so that the IDE holds source newer than the Client's. Since
+    // the last update translated, this reports the error to the Client again.
+    ide_id += MESSAGE_ID_INCREMENT;
+    send_ide_update(&mut ws_ide, ide_id, &file_path_str, untranslatable, 3.0).await;
+    assert_eq!(read_message(&mut ws_ide).await, ide_success(ide_id));
+    assert_eq!(read_message(&mut ws_client).await, client_error(ide_id));
+
+    // The Client can still report its cursor position ...
+    let mut client_id = INITIAL_CLIENT_MESSAGE_ID + MESSAGE_ID_INCREMENT;
+    send_message(
+        &mut ws_client,
+        &EditorMessage {
+            id: client_id,
+            message: EditorMessageContents::Update(UpdateMessageContents {
+                file_path: file_path_str.clone(),
+                cursor_position: None,
+                scroll_position: None,
+                is_re_translation: false,
+                contents: None,
+            }),
+        },
+    )
+    .await;
+    let em = read_message(&mut ws_ide).await;
+    assert_eq!(em.id, client_id);
+    cast!(em.message, EditorMessageContents::Update);
+    send_and_check_result(&mut ws_ide, &mut ws_client, client_id).await;
+
+    // ... but its edits are rejected. If one reached the IDE, then the next
+    // read from `ws_ide` below would fail, since it would return this edit.
+    client_id += MESSAGE_ID_INCREMENT;
+    send_client_edit(&mut ws_client, client_id, &file_path_str, 4.0).await;
+    assert_eq!(
+        read_message(&mut ws_client).await,
+        EditorMessage {
+            id: client_id,
+            message: EditorMessageContents::Result(Err(ResultErrTypes::IgnoredClientEdit(
+                translation_error.clone()
+            ))),
+        }
+    );
+
+    // The Client now holds text which the Server doesn't, so the next update
+    // which translates contains the full text.
+    ide_id += MESSAGE_ID_INCREMENT;
+    send_ide_update(&mut ws_ide, ide_id, &file_path_str, "# newest", 5.0).await;
+    assert_eq!(
+        read_message(&mut ws_client).await,
+        EditorMessage {
+            id: ide_id,
+            message: EditorMessageContents::Update(UpdateMessageContents {
+                file_path: file_path_str.clone(),
+                cursor_position: None,
+                scroll_position: None,
+                is_re_translation: false,
+                contents: Some(CodeChatForWeb {
+                    metadata: SourceFileMetadata {
+                        mode: "python".to_string(),
+                    },
+                    source: CodeMirrorDiffable::Plain(CodeMirror {
+                        doc: "\n".to_string(),
+                        doc_blocks: vec![CodeMirrorDocBlock {
+                            from: 0,
+                            to: 1,
+                            indent: String::new(),
+                            delimiter: "#".to_string(),
+                            contents: "<p>newest".to_string(),
+                        }],
+                    }),
+                    version: 5.0,
+                }),
+            }),
+        }
+    );
+    send_and_check_result(&mut ws_client, &mut ws_ide, ide_id).await;
+
+    // With the IDE's source translating again, edits from the Client reach it.
+    client_id += MESSAGE_ID_INCREMENT;
+    send_client_edit(&mut ws_client, client_id, &file_path_str, 6.0).await;
+    let em = read_message(&mut ws_ide).await;
+    assert_eq!(em.id, client_id);
+    cast!(em.message, EditorMessageContents::Update);
+    send_and_check_result(&mut ws_ide, &mut ws_client, client_id).await;
+
+    check_logger_errors(0);
+    // Report any errors produced when removing the temporary directory.
+    temp_dir.close().unwrap();
+}
+
 /// Send an `Update` message from the Client.
 #[actix_web::test]
 async fn test_vscode_ide_websocket6() {
@@ -901,7 +1209,8 @@ async fn test_vscode_ide_websocket4() {
             id: INITIAL_CLIENT_MESSAGE_ID,
             message: EditorMessageContents::CurrentFile(
                 format!(
-                    "http://localhost:{IP_PORT}/vsc/fs/{connection_id}/{}",
+                    "http://localhost:{}/vsc/fs/{connection_id}/{}",
+                    *IP_PORT,
                     file_path.to_slash().unwrap()
                 ),
                 None,
@@ -939,7 +1248,8 @@ async fn test_vscode_ide_websocket4() {
         // Get the file itself.
         assert_eq!(
             minreq::get(format!(
-                "http://localhost:{IP_PORT}/vsc/fs/{connection_id}/{}/{}",
+                "http://localhost:{}/vsc/fs/{connection_id}/{}/{}",
+                *IP_PORT,
                 test_dir_thread.to_slash().unwrap(),
                 // On Windows, send incorrect case for this file; the server
                 // should correct it.
@@ -1032,7 +1342,8 @@ async fn test_vscode_ide_websocket4() {
     let join_handle = thread::spawn(move || {
         assert_eq!(
             minreq::get(format!(
-                "http://localhost:{IP_PORT}/vsc/fs/{connection_id}/{}/toc.md",
+                "http://localhost:{}/vsc/fs/{connection_id}/{}/toc.md",
+                *IP_PORT,
                 test_dir_thread.to_slash().unwrap()
             ))
             .send()
@@ -1166,7 +1477,8 @@ async fn test_vscode_ide_websocket4a() {
             id: INITIAL_CLIENT_MESSAGE_ID,
             message: EditorMessageContents::CurrentFile(
                 format!(
-                    "http://localhost:{IP_PORT}/vsc/fs/{connection_id}/{}",
+                    "http://localhost:{}/vsc/fs/{connection_id}/{}",
+                    *IP_PORT,
                     file_path.to_slash().unwrap()
                 ),
                 None,
@@ -1209,7 +1521,8 @@ async fn test_vscode_ide_websocket4a() {
     let join_handle = thread::spawn(move || {
         // Read the file.
         let response = minreq::get(format!(
-            "http://localhost:{IP_PORT}/vsc/fs/{connection_id}/{}/{hw}",
+            "http://localhost:{}/vsc/fs/{connection_id}/{}/{hw}",
+            *IP_PORT,
             test_dir_thread.to_slash().unwrap(),
         ))
         .send()
@@ -1268,7 +1581,8 @@ async fn test_vscode_ide_websocket4b() {
             id: INITIAL_CLIENT_MESSAGE_ID,
             message: EditorMessageContents::CurrentFile(
                 format!(
-                    "http://localhost:{IP_PORT}/vsc/fs/{connection_id}/{}",
+                    "http://localhost:{}/vsc/fs/{connection_id}/{}",
+                    *IP_PORT,
                     file_path.to_slash().unwrap()
                 ),
                 None,
@@ -1311,7 +1625,8 @@ async fn test_vscode_ide_websocket4b() {
     let join_handle = thread::spawn(move || {
         // Read the file.
         let response = minreq::get(format!(
-            "http://localhost:{IP_PORT}/vsc/fs/{connection_id}/{}/{hw}",
+            "http://localhost:{}/vsc/fs/{connection_id}/{}/{hw}",
+            *IP_PORT,
             test_dir_thread.to_slash().unwrap(),
         ))
         .send()
@@ -1325,7 +1640,8 @@ async fn test_vscode_ide_websocket4b() {
 
         // Now, request the PDF as a raw file.
         let response = minreq::get(format!(
-            "http://localhost:{IP_PORT}/vsc/fs/{connection_id}/{}/{hw}?raw",
+            "http://localhost:{}/vsc/fs/{connection_id}/{}/{hw}?raw",
+            *IP_PORT,
             test_dir_thread.to_slash().unwrap(),
         ))
         .send()
@@ -1410,7 +1726,7 @@ async fn test_vscode_ide_websocket5() {
     ws_client.close(None).await.unwrap();
     loop {
         match ws_ide.next().await.unwrap().unwrap() {
-            Message::Ping(_) => ws_ide.send(Message::Pong(vec![].into())).await.unwrap(),
+            Message::Ping(data) => ws_ide.send(Message::Pong(data)).await.unwrap(),
             Message::Close(_) => break,
             _ => panic!("Unexpected message."),
         }
@@ -1431,11 +1747,685 @@ async fn test_vscode_ide_websocket9() {
     ws_ide.close(None).await.unwrap();
     loop {
         match ws_client.next().await.unwrap().unwrap() {
-            Message::Ping(_) => ws_client.send(Message::Pong(vec![].into())).await.unwrap(),
+            Message::Ping(data) => ws_client.send(Message::Pong(data)).await.unwrap(),
             Message::Close(_) => break,
             _ => panic!("Unexpected message."),
         }
     }
+
+    check_logger_errors(0);
+    // Report any errors produced when removing the temporary directory.
+    temp_dir.close().unwrap();
+}
+
+/// Verify that the Server re-translates the current file when a change to
+/// another file on disk outdates it. The current file cross-references an id
+/// which no file defines until the test rewrites the TOC on disk to define it.
+/// The project's watcher reports this change, so its consumer re-translates the
+/// TOC, outdating the current file.
+#[actix_web::test]
+async fn test_vscode_ide_websocket10() {
+    let connection_id = "test-connection-id10";
+    let (temp_dir, test_dir, mut ws_ide, mut ws_client) = prep_test!(connection_id).await;
+    open_client(&mut ws_ide).await;
+
+    // Load the current file, following the protocol in
+    // `test_vscode_ide_websocket4`.
+    let file_path_temp = fs::canonicalize(test_dir.join("test.py")).unwrap();
+    let file_path = simplified(&file_path_temp);
+    let file_path_str = file_path.to_str().unwrap().to_string();
+    send_message(
+        &mut ws_client,
+        &EditorMessage {
+            id: INITIAL_CLIENT_MESSAGE_ID,
+            message: EditorMessageContents::CurrentFile(
+                format!(
+                    "http://localhost:{}/vsc/fs/{connection_id}/{}",
+                    *IP_PORT,
+                    file_path.to_slash().unwrap()
+                ),
+                None,
+            ),
+        },
+    )
+    .await;
+    assert_eq!(
+        read_message(&mut ws_ide).await,
+        EditorMessage {
+            id: INITIAL_CLIENT_MESSAGE_ID,
+            message: EditorMessageContents::CurrentFile(file_path_str.clone(), Some(true))
+        }
+    );
+    send_message(
+        &mut ws_ide,
+        &EditorMessage {
+            id: INITIAL_CLIENT_MESSAGE_ID,
+            message: EditorMessageContents::Result(Ok(ResultOkTypes::Void)),
+        },
+    )
+    .await;
+    assert_eq!(
+        read_message(&mut ws_client).await,
+        EditorMessage {
+            id: INITIAL_CLIENT_MESSAGE_ID,
+            message: EditorMessageContents::Result(Ok(ResultOkTypes::Void))
+        }
+    );
+
+    // Fetch the current file, which the IDE doesn't have, so the Server reads
+    // it from disk.
+    let test_dir_thread = test_dir.clone();
+    let join_handle = thread::spawn(move || {
+        assert_eq!(
+            minreq::get(format!(
+                "http://localhost:{}/vsc/fs/{connection_id}/{}/test.py",
+                *IP_PORT,
+                test_dir_thread.to_slash().unwrap(),
+            ))
+            .send()
+            .unwrap()
+            .status_code,
+            200
+        );
+    });
+    let em = read_message(&mut ws_ide).await;
+    cast!(em.message, EditorMessageContents::LoadFile, a, b);
+    assert_eq!(em.id, INITIAL_MESSAGE_ID + MESSAGE_ID_INCREMENT);
+    send_message(
+        &mut ws_ide,
+        &EditorMessage {
+            id: INITIAL_MESSAGE_ID + MESSAGE_ID_INCREMENT,
+            message: EditorMessageContents::Result(Ok(ResultOkTypes::LoadFile(None))),
+        },
+    )
+    .await;
+    join_handle.join().unwrap();
+
+    // No file defines `foo` yet, so the cross-reference can't be resolved.
+    // Lacking a version from the IDE, the Server keeps its initial version.
+    assert_eq!(
+        read_message(&mut ws_client).await,
+        EditorMessage {
+            id: INITIAL_MESSAGE_ID + 2.0 * MESSAGE_ID_INCREMENT,
+            message: EditorMessageContents::Update(UpdateMessageContents {
+                file_path: file_path_str.clone(),
+                cursor_position: None,
+                scroll_position: None,
+                is_re_translation: false,
+                contents: Some(CodeChatForWeb {
+                    metadata: SourceFileMetadata {
+                        mode: "python".to_string(),
+                    },
+                    source: CodeMirrorDiffable::Plain(CodeMirror {
+                        doc: "\n".to_string(),
+                        doc_blocks: vec![CodeMirrorDocBlock {
+                            from: 0,
+                            to: 1,
+                            indent: String::new(),
+                            delimiter: "#".to_string(),
+                            contents: r#"<p>See <xref contenteditable=false data-content ref=foo><span class=cc-error>id "foo" not found</span></xref>."#.to_string(),
+                        }],
+                    }),
+                    version: 0.0,
+                }),
+            }),
+        }
+    );
+    send_message(
+        &mut ws_client,
+        &EditorMessage {
+            id: INITIAL_MESSAGE_ID + 2.0 * MESSAGE_ID_INCREMENT,
+            message: EditorMessageContents::Result(Ok(ResultOkTypes::Void)),
+        },
+    )
+    .await;
+    assert_eq!(
+        read_message(&mut ws_ide).await,
+        EditorMessage {
+            id: INITIAL_MESSAGE_ID + 2.0 * MESSAGE_ID_INCREMENT,
+            message: EditorMessageContents::Result(Ok(ResultOkTypes::Void)),
+        }
+    );
+
+    // Define `foo` by rewriting the TOC on disk. After its debounce (2 s,
+    // checked every 0.5 s, so within `read_message`'s timeout), the watcher
+    // reports this change, so the consumer re-translates the TOC.
+    //
+    // The consumer's initial scan of the project may reach the TOC on either
+    // side of this write; either way, only one commit defines `foo`, outdating
+    // the current file once. A scan before the write finds no ids in the TOC. A
+    // scan after it commits the new TOC, which makes the watcher's report a
+    // no-op: the TOC's metadata then matches the cache's, so the consumer skips
+    // it.
+    fs::write(test_dir.join("toc.md"), "<h1 id=\"foo\">Foo</h1>\n").unwrap();
+
+    // Translating the TOC outdates the current file, which the Server
+    // re-translates, sending the Client the resolved cross-reference. The
+    // source is unchanged, so the version is too.
+    assert_eq!(
+        read_message(&mut ws_client).await,
+        EditorMessage {
+            id: INITIAL_MESSAGE_ID + 3.0 * MESSAGE_ID_INCREMENT,
+            message: EditorMessageContents::Update(UpdateMessageContents {
+                file_path: file_path_str.clone(),
+                cursor_position: None,
+                scroll_position: None,
+                is_re_translation: true,
+                contents: Some(CodeChatForWeb {
+                    metadata: SourceFileMetadata {
+                        mode: "python".to_string(),
+                    },
+                    source: CodeMirrorDiffable::Diff(CodeMirrorDiff {
+                        doc: vec![],
+                        doc_blocks: vec![CodeMirrorDocBlockTransaction::Update(
+                            CodeMirrorDocBlockUpdate {
+                                from: 0,
+                                from_new: None,
+                                to: None,
+                                indent: None,
+                                delimiter: None,
+                                contents: vec![StringDiff {
+                                    from: 0,
+                                    to: Some(110),
+                                    insert: "<p>See <xref contenteditable=false data-content ref=foo><a href=toc.md#foo>Foo</a></xref>.".to_string(),
+                                }],
+                            }
+                        )],
+                        version: 0.0,
+                    }),
+                    version: 0.0,
+                }),
+            }),
+        }
+    );
+    send_message(
+        &mut ws_client,
+        &EditorMessage {
+            id: INITIAL_MESSAGE_ID + 3.0 * MESSAGE_ID_INCREMENT,
+            message: EditorMessageContents::Result(Ok(ResultOkTypes::Void)),
+        },
+    )
+    .await;
+    assert_eq!(
+        read_message(&mut ws_ide).await,
+        EditorMessage {
+            id: INITIAL_MESSAGE_ID + 3.0 * MESSAGE_ID_INCREMENT,
+            message: EditorMessageContents::Result(Ok(ResultOkTypes::Void)),
+        }
+    );
+
+    check_logger_errors(0);
+    // Report any errors produced when removing the temporary directory.
+    temp_dir.close().unwrap();
+}
+
+/// Have the Client acknowledge a message from the Server, then verify that the
+/// Server forwards the acknowledgement to the IDE.
+async fn acknowledge<S: AsyncRead + AsyncWrite + Unpin>(
+    // The Client's websocket.
+    ws_client: &mut WebSocketStream<S>,
+    // The IDE's websocket.
+    ws_ide: &mut WebSocketStream<S>,
+    // The id of the message to acknowledge.
+    id: f64,
+) {
+    let result = EditorMessage {
+        id,
+        message: EditorMessageContents::Result(Ok(ResultOkTypes::Void)),
+    };
+    send_message(ws_client, &result).await;
+    assert_eq!(read_message(ws_ide).await, result);
+}
+
+/// Fetch the TOC as the Client's sidebar does. The IDE reports that it doesn't
+/// have the TOC, so the Server reads it from disk.
+async fn fetch_sidebar_toc<S: AsyncRead + AsyncWrite + Unpin>(
+    // The IDE's websocket.
+    ws_ide: &mut WebSocketStream<S>,
+    // The connection whose Client fetches the TOC.
+    connection_id: &str,
+    // The directory containing the TOC.
+    test_dir: &Path,
+    // The id of the `LoadFile` message the Server sends to the IDE.
+    load_file_id: f64,
+    // The body of the response: the page showing the TOC.
+) -> String {
+    let url = format!(
+        "http://localhost:{}/vsc/fs/{connection_id}/{}/toc.md?mode=toc",
+        *IP_PORT,
+        test_dir.to_slash().unwrap()
+    );
+    let join_handle = thread::spawn(move || {
+        let response = minreq::get(url).send().unwrap();
+        assert_eq!(response.status_code, 200);
+        response.as_str().unwrap().to_string()
+    });
+    let em = read_message(ws_ide).await;
+    let (_path, is_current) = cast!(
+        em.message,
+        EditorMessageContents::LoadFile,
+        path,
+        is_current
+    );
+    assert!(!is_current);
+    assert_eq!(em.id, load_file_id);
+    send_message(
+        ws_ide,
+        &EditorMessage {
+            id: load_file_id,
+            message: EditorMessageContents::Result(Ok(ResultOkTypes::LoadFile(None))),
+        },
+    )
+    .await;
+    join_handle.join().unwrap()
+}
+
+/// Build an `Update` carrying the full text of a file, as the IDE sends it.
+fn ide_update(
+    // The file's path.
+    file_path: &str,
+    // The file's lexer.
+    mode: &str,
+    // The file's new text.
+    doc: &str,
+    // The file's new version.
+    version: f64,
+    // The `Update` message.
+) -> EditorMessageContents {
+    EditorMessageContents::Update(UpdateMessageContents {
+        file_path: file_path.to_string(),
+        cursor_position: None,
+        scroll_position: None,
+        is_re_translation: false,
+        contents: Some(CodeChatForWeb {
+            metadata: SourceFileMetadata {
+                mode: mode.to_string(),
+            },
+            source: CodeMirrorDiffable::Plain(CodeMirror {
+                doc: doc.to_string(),
+                doc_blocks: vec![],
+            }),
+            version,
+        }),
+    })
+}
+
+/// Verify that the Server refreshes the TOC in the Client's sidebar when its
+/// project's cache reports the TOC outdated -- the TOC cross-references a
+/// heading in the current file, which the IDE then renames -- or changed on
+/// disk.
+#[actix_web::test]
+async fn test_vscode_ide_websocket11() {
+    let connection_id = "test-connection-id11";
+    let (temp_dir, test_dir, mut ws_ide, mut ws_client) = prep_test!(connection_id).await;
+    open_client(&mut ws_ide).await;
+
+    // Load the current file, following the protocol in
+    // `test_vscode_ide_websocket10`.
+    let file_path_temp = fs::canonicalize(test_dir.join("test.py")).unwrap();
+    let file_path = simplified(&file_path_temp);
+    let file_path_str = file_path.to_str().unwrap().to_string();
+    send_message(
+        &mut ws_client,
+        &EditorMessage {
+            id: INITIAL_CLIENT_MESSAGE_ID,
+            message: EditorMessageContents::CurrentFile(
+                format!(
+                    "http://localhost:{}/vsc/fs/{connection_id}/{}",
+                    *IP_PORT,
+                    file_path.to_slash().unwrap()
+                ),
+                None,
+            ),
+        },
+    )
+    .await;
+    assert_eq!(
+        read_message(&mut ws_ide).await,
+        EditorMessage {
+            id: INITIAL_CLIENT_MESSAGE_ID,
+            message: EditorMessageContents::CurrentFile(file_path_str.clone(), Some(true))
+        }
+    );
+    send_message(
+        &mut ws_ide,
+        &EditorMessage {
+            id: INITIAL_CLIENT_MESSAGE_ID,
+            message: EditorMessageContents::Result(Ok(ResultOkTypes::Void)),
+        },
+    )
+    .await;
+    assert_eq!(
+        read_message(&mut ws_client).await,
+        EditorMessage {
+            id: INITIAL_CLIENT_MESSAGE_ID,
+            message: EditorMessageContents::Result(Ok(ResultOkTypes::Void))
+        }
+    );
+    let test_dir_thread = test_dir.clone();
+    let join_handle = thread::spawn(move || {
+        assert_eq!(
+            minreq::get(format!(
+                "http://localhost:{}/vsc/fs/{connection_id}/{}/test.py",
+                *IP_PORT,
+                test_dir_thread.to_slash().unwrap(),
+            ))
+            .send()
+            .unwrap()
+            .status_code,
+            200
+        );
+    });
+    let em = read_message(&mut ws_ide).await;
+    cast!(em.message, EditorMessageContents::LoadFile, a, b);
+    assert_eq!(em.id, INITIAL_MESSAGE_ID + MESSAGE_ID_INCREMENT);
+    send_message(
+        &mut ws_ide,
+        &EditorMessage {
+            id: INITIAL_MESSAGE_ID + MESSAGE_ID_INCREMENT,
+            message: EditorMessageContents::Result(Ok(ResultOkTypes::LoadFile(None))),
+        },
+    )
+    .await;
+    join_handle.join().unwrap();
+    let em = read_message(&mut ws_client).await;
+    cast!(em.message, EditorMessageContents::Update);
+    assert_eq!(em.id, INITIAL_MESSAGE_ID + 2.0 * MESSAGE_ID_INCREMENT);
+    acknowledge(
+        &mut ws_client,
+        &mut ws_ide,
+        INITIAL_MESSAGE_ID + 2.0 * MESSAGE_ID_INCREMENT,
+    )
+    .await;
+
+    // The sidebar's TOC shows the heading's text.
+    let toc_page = fetch_sidebar_toc(
+        &mut ws_ide,
+        connection_id,
+        &test_dir,
+        INITIAL_MESSAGE_ID + 3.0 * MESSAGE_ID_INCREMENT,
+    )
+    .await;
+    assert_contains!(toc_page, "<a href=test.py#foo>Foo</a>");
+
+    // Rename the heading in the IDE. The Client receives the edit...
+    send_message(
+        &mut ws_ide,
+        &EditorMessage {
+            id: INITIAL_IDE_MESSAGE_ID,
+            message: ide_update(&file_path_str, "python", "# <h1 id=\"foo\">Bar</h1>\n", 1.0),
+        },
+    )
+    .await;
+    let em = read_message(&mut ws_client).await;
+    cast!(em.message, EditorMessageContents::Update);
+    assert_eq!(em.id, INITIAL_IDE_MESSAGE_ID);
+    acknowledge(&mut ws_client, &mut ws_ide, INITIAL_IDE_MESSAGE_ID).await;
+
+    // ...then, since the edit outdated the TOC, the TOC's new rendering.
+    assert_eq!(
+        read_message(&mut ws_client).await,
+        EditorMessage {
+            id: INITIAL_MESSAGE_ID + 4.0 * MESSAGE_ID_INCREMENT,
+            message: EditorMessageContents::UpdateToc(
+                "<ul><li><xref contenteditable=false data-content ref=foo><a href=test.py#foo>Bar</a></xref></ul>"
+                    .to_string()
+            ),
+        }
+    );
+    acknowledge(
+        &mut ws_client,
+        &mut ws_ide,
+        INITIAL_MESSAGE_ID + 4.0 * MESSAGE_ID_INCREMENT,
+    )
+    .await;
+
+    // Change the TOC on disk. Once the cache's watcher reports this, the Server
+    // re-loads the TOC, asking the IDE for it first...
+    fs::write(
+        test_dir.join("toc.md"),
+        "* <xref ref=\"foo\"></xref>\n* More\n",
+    )
+    .unwrap();
+    let em = read_message(&mut ws_ide).await;
+    let (path, is_current) = cast!(
+        em.message,
+        EditorMessageContents::LoadFile,
+        path,
+        is_current
+    );
+    assert_eq!(path.file_name().unwrap(), "toc.md");
+    assert!(!is_current);
+    assert_eq!(em.id, INITIAL_MESSAGE_ID + 5.0 * MESSAGE_ID_INCREMENT);
+    send_message(
+        &mut ws_ide,
+        &EditorMessage {
+            id: INITIAL_MESSAGE_ID + 5.0 * MESSAGE_ID_INCREMENT,
+            message: EditorMessageContents::Result(Ok(ResultOkTypes::LoadFile(None))),
+        },
+    )
+    .await;
+    // ...then, since the IDE doesn't have it, from disk.
+    assert_eq!(
+        read_message(&mut ws_client).await,
+        EditorMessage {
+            id: INITIAL_MESSAGE_ID + 6.0 * MESSAGE_ID_INCREMENT,
+            message: EditorMessageContents::UpdateToc(
+                "<ul><li><xref contenteditable=false data-content ref=foo><a href=test.py#foo>Bar</a></xref><li>More</ul>"
+                    .to_string()
+            ),
+        }
+    );
+    acknowledge(
+        &mut ws_client,
+        &mut ws_ide,
+        INITIAL_MESSAGE_ID + 6.0 * MESSAGE_ID_INCREMENT,
+    )
+    .await;
+
+    check_logger_errors(0);
+    // Report any errors produced when removing the temporary directory.
+    temp_dir.close().unwrap();
+}
+
+/// Verify that editing the TOC, from either the IDE or the Client, refreshes
+/// the TOC in the Client's sidebar, unless the edit leaves its rendering
+/// unchanged.
+#[actix_web::test]
+async fn test_vscode_ide_websocket12() {
+    let connection_id = "test-connection-id12";
+    let (temp_dir, test_dir, mut ws_ide, mut ws_client) = prep_test!(connection_id).await;
+    open_client(&mut ws_ide).await;
+
+    // Make the TOC the current file, following the protocol in
+    // `test_vscode_ide_websocket10`.
+    let file_path_temp = fs::canonicalize(test_dir.join("toc.md")).unwrap();
+    let file_path = simplified(&file_path_temp);
+    let file_path_str = file_path.to_str().unwrap().to_string();
+    send_message(
+        &mut ws_client,
+        &EditorMessage {
+            id: INITIAL_CLIENT_MESSAGE_ID,
+            message: EditorMessageContents::CurrentFile(
+                format!(
+                    "http://localhost:{}/vsc/fs/{connection_id}/{}",
+                    *IP_PORT,
+                    file_path.to_slash().unwrap()
+                ),
+                None,
+            ),
+        },
+    )
+    .await;
+    assert_eq!(
+        read_message(&mut ws_ide).await,
+        EditorMessage {
+            id: INITIAL_CLIENT_MESSAGE_ID,
+            message: EditorMessageContents::CurrentFile(file_path_str.clone(), Some(true))
+        }
+    );
+    send_message(
+        &mut ws_ide,
+        &EditorMessage {
+            id: INITIAL_CLIENT_MESSAGE_ID,
+            message: EditorMessageContents::Result(Ok(ResultOkTypes::Void)),
+        },
+    )
+    .await;
+    assert_eq!(
+        read_message(&mut ws_client).await,
+        EditorMessage {
+            id: INITIAL_CLIENT_MESSAGE_ID,
+            message: EditorMessageContents::Result(Ok(ResultOkTypes::Void))
+        }
+    );
+    let test_dir_thread = test_dir.clone();
+    let join_handle = thread::spawn(move || {
+        assert_eq!(
+            minreq::get(format!(
+                "http://localhost:{}/vsc/fs/{connection_id}/{}/toc.md",
+                *IP_PORT,
+                test_dir_thread.to_slash().unwrap(),
+            ))
+            .send()
+            .unwrap()
+            .status_code,
+            200
+        );
+    });
+    let em = read_message(&mut ws_ide).await;
+    let (_path, is_current) = cast!(
+        em.message,
+        EditorMessageContents::LoadFile,
+        path,
+        is_current
+    );
+    assert!(is_current);
+    assert_eq!(em.id, INITIAL_MESSAGE_ID + MESSAGE_ID_INCREMENT);
+    send_message(
+        &mut ws_ide,
+        &EditorMessage {
+            id: INITIAL_MESSAGE_ID + MESSAGE_ID_INCREMENT,
+            message: EditorMessageContents::Result(Ok(ResultOkTypes::LoadFile(None))),
+        },
+    )
+    .await;
+    join_handle.join().unwrap();
+    let em = read_message(&mut ws_client).await;
+    cast!(em.message, EditorMessageContents::Update);
+    assert_eq!(em.id, INITIAL_MESSAGE_ID + 2.0 * MESSAGE_ID_INCREMENT);
+    acknowledge(
+        &mut ws_client,
+        &mut ws_ide,
+        INITIAL_MESSAGE_ID + 2.0 * MESSAGE_ID_INCREMENT,
+    )
+    .await;
+    let toc_page = fetch_sidebar_toc(
+        &mut ws_ide,
+        connection_id,
+        &test_dir,
+        INITIAL_MESSAGE_ID + 3.0 * MESSAGE_ID_INCREMENT,
+    )
+    .await;
+    assert_contains!(toc_page, "<h1>Contents</h1>");
+
+    // Edit the TOC in the IDE. The Client receives the edit, then the sidebar's
+    // new rendering of it.
+    send_message(
+        &mut ws_ide,
+        &EditorMessage {
+            id: INITIAL_IDE_MESSAGE_ID,
+            message: ide_update(&file_path_str, "markdown", "# Contents\n\nMore\n", 1.0),
+        },
+    )
+    .await;
+    let em = read_message(&mut ws_client).await;
+    cast!(em.message, EditorMessageContents::Update);
+    assert_eq!(em.id, INITIAL_IDE_MESSAGE_ID);
+    acknowledge(&mut ws_client, &mut ws_ide, INITIAL_IDE_MESSAGE_ID).await;
+    assert_eq!(
+        read_message(&mut ws_client).await,
+        EditorMessage {
+            id: INITIAL_MESSAGE_ID + 4.0 * MESSAGE_ID_INCREMENT,
+            message: EditorMessageContents::UpdateToc("<h1>Contents</h1><p>More".to_string()),
+        }
+    );
+    acknowledge(
+        &mut ws_client,
+        &mut ws_ide,
+        INITIAL_MESSAGE_ID + 4.0 * MESSAGE_ID_INCREMENT,
+    )
+    .await;
+
+    // An edit which doesn't change the TOC's rendering doesn't refresh the
+    // sidebar; otherwise, an `UpdateToc` would precede the one checked below.
+    send_message(
+        &mut ws_ide,
+        &EditorMessage {
+            id: INITIAL_IDE_MESSAGE_ID + MESSAGE_ID_INCREMENT,
+            message: ide_update(&file_path_str, "markdown", "# Contents\n\nMore\n\n", 2.0),
+        },
+    )
+    .await;
+    let em = read_message(&mut ws_client).await;
+    cast!(em.message, EditorMessageContents::Update);
+    assert_eq!(em.id, INITIAL_IDE_MESSAGE_ID + MESSAGE_ID_INCREMENT);
+    acknowledge(
+        &mut ws_client,
+        &mut ws_ide,
+        INITIAL_IDE_MESSAGE_ID + MESSAGE_ID_INCREMENT,
+    )
+    .await;
+
+    // Edit the TOC in the Client. The sidebar receives the new rendering, while
+    // the IDE receives the edit.
+    send_message(
+        &mut ws_client,
+        &EditorMessage {
+            id: INITIAL_CLIENT_MESSAGE_ID + MESSAGE_ID_INCREMENT,
+            message: EditorMessageContents::Update(UpdateMessageContents {
+                file_path: file_path_str.clone(),
+                cursor_position: None,
+                scroll_position: None,
+                is_re_translation: false,
+                contents: Some(CodeChatForWeb {
+                    metadata: SourceFileMetadata {
+                        mode: "markdown".to_string(),
+                    },
+                    source: CodeMirrorDiffable::Plain(CodeMirror {
+                        doc: "<h1>Contents</h1><p>More and more</p>".to_string(),
+                        doc_blocks: vec![],
+                    }),
+                    version: 3.0,
+                }),
+            }),
+        },
+    )
+    .await;
+    assert_eq!(
+        read_message(&mut ws_client).await,
+        EditorMessage {
+            id: INITIAL_MESSAGE_ID + 5.0 * MESSAGE_ID_INCREMENT,
+            message: EditorMessageContents::UpdateToc(
+                "<h1>Contents</h1><p>More and more".to_string()
+            ),
+        }
+    );
+    let em = read_message(&mut ws_ide).await;
+    cast!(em.message, EditorMessageContents::Update);
+    assert_eq!(em.id, INITIAL_CLIENT_MESSAGE_ID + MESSAGE_ID_INCREMENT);
+    let result = EditorMessage {
+        id: INITIAL_CLIENT_MESSAGE_ID + MESSAGE_ID_INCREMENT,
+        message: EditorMessageContents::Result(Ok(ResultOkTypes::Void)),
+    };
+    send_message(&mut ws_ide, &result).await;
+    assert_eq!(read_message(&mut ws_client).await, result);
+    acknowledge(
+        &mut ws_client,
+        &mut ws_ide,
+        INITIAL_MESSAGE_ID + 5.0 * MESSAGE_ID_INCREMENT,
+    )
+    .await;
 
     check_logger_errors(0);
     // Report any errors produced when removing the temporary directory.

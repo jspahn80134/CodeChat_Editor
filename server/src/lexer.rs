@@ -1,4 +1,5 @@
-// Copyright (C) 2026 Bryan A. Jones.
+// The CodeChat Editor, a word processor for software developers.<br>Copyright
+// (C) 2024-2026 Bryan A. Jones.
 //
 // This file is part of the CodeChat Editor. The CodeChat Editor is free
 // software: you can redistribute it and/or modify it under the terms of the GNU
@@ -704,7 +705,7 @@ pub fn source_lexer(
     let mut append_code_doc_block = |indent: &str, delimiter: &str, contents: &str| {
         // Don't append empty entries.
         if delimiter.is_empty() && contents.is_empty() {
-            assert!(indent.is_empty());
+            assert_eq!(indent, "");
             return;
         }
         // Define a line as any characters up to an including a newline. If the

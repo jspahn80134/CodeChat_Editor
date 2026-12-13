@@ -1,4 +1,5 @@
-// Copyright (C) 2026 Bryan A. Jones.
+// The CodeChat Editor, a word processor for software developers.<br>Copyright
+// (C) 2024-2026 Bryan A. Jones.
 //
 // This file is part of the CodeChat Editor. The CodeChat Editor is free
 // software: you can redistribute it and/or modify it under the terms of the GNU
@@ -52,7 +53,7 @@ use actix_web::{
 };
 
 use actix_web_httpauth::{extractors::basic::BasicAuth, middleware::HttpAuthentication};
-use actix_ws::AggregatedMessage;
+use actix_ws::{AggregatedMessage, CloseCode, CloseReason};
 use bytes::Bytes;
 use dunce::simplified;
 use futures_util::StreamExt;
@@ -63,6 +64,7 @@ use log4rs::{
     self,
     config::{Deserializers, load_config_file},
 };
+use lru::LruCache;
 use mime::Mime;
 use mime_guess;
 use path_slash::PathBufExt;
@@ -78,7 +80,7 @@ use tokio::{
         oneshot,
     },
     task::JoinHandle,
-    time::sleep,
+    time::{Instant, MissedTickBehavior, interval_at, sleep},
 };
 use ts_rs::TS;
 use url::Url;
@@ -86,7 +88,8 @@ use url::Url;
 // ### Local
 //use crate::capture::EventCapture;
 use crate::processing::{
-    CodeChatForWeb, SourceToCodeChatForWebError, TranslationResultsString, cache::CacheMap,
+    CodeChatForWeb, SourceToCodeChatForWebError, TranslationResultsString,
+    cache::{CacheMap, cache_map_capacity},
     find_path_to_toc, source_to_codechat_for_web_string,
 };
 
@@ -151,6 +154,17 @@ pub enum SimpleHttpResponse {
     /// The file contents are not UTF-8; serve it from the filesystem path
     /// provided.
     Bin(PathBuf),
+}
+
+/// What a page served by `file_to_response` shows, which the processing task
+/// tracks in order to update that page later.
+#[derive(Debug)]
+pub enum ServedContents {
+    /// The page is a Client, which this `Update` populates with the file's
+    /// contents.
+    Client(UpdateMessageContents),
+    /// The page is the TOC shown in a sidebar, which consists of this HTML.
+    Toc(String),
 }
 
 // List all the possible errors when responding to an HTTP request. See
@@ -237,6 +251,10 @@ pub enum EditorMessageContents {
     /// HTML for the CodeChat Editor Client to display in its built-in browser.
     /// Valid destinations: IDE.
     ClientHtml(String),
+    /// Replace the contents of the TOC in the Client's sidebar with the
+    /// provided HTML, the TOC re-rendered after a change which outdated it.
+    /// Valid destinations: Client.
+    UpdateToc(String),
     /// Sent when the IDE or Client websocket was closed, indicating that the
     /// unclosed websocket should be closed as well. Therefore, this message
     /// will never be received by the IDE or Client. Valid destinations: Server.
@@ -299,6 +317,8 @@ pub enum ResultErrTypes {
     CannotTranslateSource(String),
     #[error("unable to translate CodeChat to source: {0}")]
     CannotTranslateCodeChat(String),
+    #[error("ignoring this edit, since the IDE's newer text can't be translated: {0}")]
+    IgnoredClientEdit(String),
     #[error("TODO: support for updates with diffable sources")]
     TodoDiffSupport,
     #[error("TODO: support for binary files")]
@@ -475,9 +495,18 @@ pub const REPLY_TIMEOUT_MS: Duration = if cfg!(test) {
     Duration::from_secs(15)
 };
 
-/// The time to wait for a pong from the websocket in response to a ping sent by
-/// this server.
-const WEBSOCKET_PING_DELAY: Duration = Duration::from_secs(2);
+/// How often this server pings each websocket, which is also how long it waits
+/// for the answering pong before closing the websocket. The unit tests in
+/// `ide/vscode/tests.rs` read one websocket of a pair while leaving the other
+/// unread, and tungstenite answers a ping only while its websocket is read.
+/// Waiting on the cache's watcher can leave a websocket unread for longer than
+/// twice the normal delay, so the unit tests use a delay which no wait
+/// approaches.
+const WEBSOCKET_PING_DELAY: Duration = if cfg!(test) {
+    Duration::from_secs(10)
+} else {
+    Duration::from_secs(2)
+};
 
 /// A few message IDs reserved for use during startup or for sending errors.
 pub const RESERVED_MESSAGE_ID: f64 = 0.0;
@@ -738,6 +767,15 @@ pub fn get_client_framework(
                                     <div style='text-align:center;font-family:Trebuchet MS;'>
                                         <h1>The CodeChat Editor</h1>
                                         <p>Waiting for initial render. Switch the active source code window to begin.</p>
+                                        <p>
+                                            The CodeChat Editor, a word processor for software developers.<br>
+                                            Copyright (C) 2024-2026 Bryan A. Jones.
+                                        </p>
+                                        <p>
+                                            This program comes with ABSOLUTELY NO WARRANTY; for details see the <a href='https://github.com/bjones1/CodeChat_Editor/blob/main/LICENSE.md#15-disclaimer-of-warranty'>license</a>.
+                                            This is free software, and you are welcome to redistribute it
+                                            under <a href='https://github.com/bjones1/CodeChat_Editor/blob/main/LICENSE.md'>certain conditions</a>.
+                                        </p>
                                     </div>
                                 </div>
                             </body>
@@ -932,9 +970,9 @@ pub async fn file_to_response(
     // The response to send back to the HTTP endpoint.
     SimpleHttpResponse,
     // If the response is a Client, also return the appropriate `Update` data to
-    // populate the Client with the parsed `file_contents`. In all other cases,
-    // return None.
-    Option<UpdateMessageContents>,
+    // populate the Client with the parsed `file_contents`; if it's a TOC, also
+    // return the TOC's HTML. In all other cases, return None.
+    Option<ServedContents>,
 ) {
     // Use a lossy conversion, since this is UI display, not filesystem access.
     let file_path = &http_request.file_path;
@@ -1102,7 +1140,7 @@ pub async fn file_to_response(
                         </body>
                     </html>"#,
                 )),
-                None,
+                Some(ServedContents::Toc(html)),
             );
         }
     };
@@ -1174,13 +1212,13 @@ pub async fn file_to_response(
         )),
         // If this file is editable and is the main file, send an `Update`. The
         // `simple_http_response` contains the Client.
-        Some(UpdateMessageContents {
+        Some(ServedContents::Client(UpdateMessageContents {
             file_path: file_path.to_string(),
             cursor_position: None,
             scroll_position: None,
             is_re_translation: false,
             contents: Some(codechat_for_web),
-        }),
+        })),
     )
 }
 
@@ -1323,28 +1361,30 @@ pub fn client_websocket<S: BuildHasher + 'static>(
         // otherwise, closing represents a network interruption (such as the
         // computer going to sleep).
         let mut is_closing = false;
+        // The status code and description which the Server's Close frame sends
+        // the websocket's client, if any.
+        let mut close_reason: Option<CloseReason> = None;
         // True if a ping was sent, but a matching pong wasn't yet received.
         let mut sent_ping = false;
+        // Ping on a fixed schedule, rather than after a quiet period, so that
+        // a steady stream of outgoing messages can't put off the ping, and
+        // with it the detection of a broken websocket, indefinitely. A send
+        // which stalls the loop past a tick mustn't produce a burst of
+        // catch-up ticks, which would close the websocket before its pong
+        // could arrive.
+        let mut ping_interval =
+            interval_at(Instant::now() + WEBSOCKET_PING_DELAY, WEBSOCKET_PING_DELAY);
+        ping_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
         loop {
             select! {
-                // Send pings on a regular basis.
-                () = sleep(WEBSOCKET_PING_DELAY) => {
-                    if sent_ping {
-                        // If we haven't received the answering pong, the
-                        // websocket must be broken.
-                        break;
-                    }
-                    // Send a ping to check that the websocket is still open.
-                    // For example, putting a PC to sleep then waking it breaks
-                    // the websocket, but the server doesn't detect this without
-                    // sending a ping (which then fails).
-                    if let Err(err) = session.ping(&Bytes::new()).await {
-                        error!("Unable to send ping: {err}");
-                        break;
-                    }
-                    sent_ping = true;
-                }
+                // Poll the branches in the order written, rather than at
+                // random. Reading the websocket comes first, so that a tick
+                // never judges the websocket broken while the answering pong
+                // waits unread, as it may after a send stalls the loop. The
+                // tick comes before outgoing messages, so that a steady stream
+                // of those can't put off the ping.
+                biased;
 
                 // Process a message received from the websocket.
                 Some(msg_wrapped) = aggregated_msg_stream.next() => {
@@ -1393,6 +1433,7 @@ pub fn client_websocket<S: BuildHasher + 'static>(
                                                 // Check for an invalid message.
                                                 EditorMessageContents::LoadFile(..) |
                                                 EditorMessageContents::ClientHtml(_) |
+                                                EditorMessageContents::UpdateToc(_) |
                                                 EditorMessageContents::Closed => {
                                                     let err = ResultErrTypes::ClientIllegalMessage;
                                                     error!("{err}");
@@ -1432,10 +1473,37 @@ pub fn client_websocket<S: BuildHasher + 'static>(
                                 }
                             }
                         }
+                        // A protocol error must
+                        // [fail the connection](https://www.rfc-editor.org/rfc/rfc6455#section-7.1.7),
+                        // sending a Close frame with an
+                        // [appropriate status code](https://www.rfc-editor.org/rfc/rfc6455#section-7.4.1).
+                        // The stream may also report the same error on every
+                        // poll, which, since this branch is polled first,
+                        // would starve the others.
                         Err(err) => {
                             error!("websocket receive error {err:?}");
+                            close_reason = Some(CloseCode::Protocol.into());
+                            break;
                         }
                     }
+                }
+
+                // Send pings on a regular basis.
+                _ = ping_interval.tick() => {
+                    if sent_ping {
+                        // If we haven't received the answering pong, the
+                        // websocket must be broken.
+                        break;
+                    }
+                    // Send a ping to check that the websocket is still open.
+                    // For example, putting a PC to sleep then waking it breaks
+                    // the websocket, but the server doesn't detect this without
+                    // sending a ping (which then fails).
+                    if let Err(err) = session.ping(&Bytes::new()).await {
+                        error!("Unable to send ping: {err}");
+                        break;
+                    }
+                    sent_ping = true;
                 }
 
                 // Forward a message from the processing task to the websocket.
@@ -1491,7 +1559,7 @@ pub fn client_websocket<S: BuildHasher + 'static>(
         }
 
         // Shut down the session, to stop any incoming messages.
-        if let Err(err) = session.close(None).await {
+        if let Err(err) = session.close(close_reason).await {
             error!("Unable to close session: {err}");
         }
 
@@ -1688,7 +1756,9 @@ fn make_app_data_with_capture_spool(
         connection_id: Mutex::new(HashSet::new()),
         credentials,
         capture,
-        cache: Arc::new(Mutex::new(HashMap::new())),
+        // There are no connections yet; `translation_task` resizes this as
+        // they come and go.
+        cache: Arc::new(Mutex::new(LruCache::new(cache_map_capacity(0)))),
     })
 }
 
@@ -1735,8 +1805,7 @@ impl<A: RegisterRoutes, B: RegisterRoutes> RegisterRoutes for (A, B) {
 // standalone CLI's `start`/`stop` subcommands. The VSCode extension embeds the
 // server in-process and controls its lifecycle directly via
 // \[`crate::ide::CodeChatEditorServer::stop_server`\], so it doesn't need these
-// routes. This crate's own test harness (`ide::vscode::tests`) also registers
-// them, reusing `/ping` to detect when its shared test webserver has started.
+// routes.
 #[derive(Clone)]
 pub struct LifecycleRoutes;
 

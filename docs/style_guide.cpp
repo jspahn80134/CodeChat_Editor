@@ -1,10 +1,5 @@
-// <h1 id="cc-nNZ6Gs2uWD"><code>style_guide.cpp</code> - Literate programming using the CodeChat Editor</h1>
-//
-// This document, written as a C++ source file, primarily demonstrates the use
-// of the CodeChat Editor in literate programming. It should be viewed using the
-// CodeChat Editor.
-//
-// Copyright (C) 2026 Bryan A. Jones.
+// The CodeChat Editor, a word processor for software developers.<br>Copyright
+// (C) 2024-2026 Bryan A. Jones.
 //
 // This file is part of the CodeChat Editor. The CodeChat Editor is free
 // software: you can redistribute it and/or modify it under the terms of the GNU
@@ -20,6 +15,12 @@
 // the CodeChat Editor. If not, see
 // [http://www.gnu.org/licenses](http://www.gnu.org/licenses).
 //
+// <h1 id="cc-nNZ6Gs2uWD"><code>style_guide.cpp</code> - Literate programming using the CodeChat Editor</h1>
+//
+// This document, written as a C++ source file, primarily demonstrates the use
+// of the CodeChat Editor in literate programming. It should be viewed using the
+// CodeChat Editor.
+//
 // Introduction
 // ------------
 //
@@ -27,9 +28,9 @@
 // CodeChat Editor. For basic use, see the [user manual](../README.md).
 //
 // The CodeChat Editor divides code into code blocks and documentation (doc)
-// blocks.​ These blocks are separated by newlines; comments on the same line as
-// code are not interpreted doc blocks.​ Doc blocks must have 1 space after the
-// comment delimiter.​ For example, this paragraph is a doc block;
+// blocks. These blocks are separated by newlines; comments on the same line as
+// code are not interpreted doc blocks. Doc blocks must have at least one space after the
+// comment delimiter. For example, this paragraph is a doc block;
 
 const char* CODE_BLOCK =
     "this is a code block."; // Comments here are NOT part of a doc block.
@@ -63,7 +64,7 @@ const char* CODE_BLOCK =
 // handle.
 //
 // **Phase 2 - writing.** As you write code, save links to helpful code
-// snippets, documentation, and ideas. ​Update the approach you sketched out as
+// snippets, documentation, and ideas. Update the approach you sketched out as
 // your learn what works (and doesn't) through the development process. Explain
 // any pieces of code that took significant development or debug time, or which
 // contain difficult to understand code.
@@ -109,6 +110,12 @@ class LedBlinker {
     );
 };
 
+// Keep comments in source files short. Place specifications or long
+// documentation for a file in an accompanying Markdown file, and refer to it
+// following the file's title. For example, `cache.rs` refers to
+// `cache-spec.md`, which gives the <xref ref="cc-P-g5o100jN">design of the
+// cache</xref>.
+//
 // Use of mathematics
 // ------------------
 //
