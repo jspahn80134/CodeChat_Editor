@@ -906,17 +906,34 @@ async function applyCaptureServiceStatus(
     // True if this status still belongs to the active token operation.
 ): Promise<boolean> {
     if (
-        extensionCaptureSessionStarted &&
-        (captureParticipantId !== status.participant_id ||
+        captureTokenRuntimeState.participantId !== "" &&
+        (captureTokenRuntimeState.participantId !== status.participant_id ||
             !status.capture_enabled)
     ) {
-        // Prevent a concurrent settings change from reopening the old session.
+        // A concurrent pause can already have marked the session closed.
+        // Still wait for its native stop before applying the new identity.
         captureTokenRuntimeState.tokenStatus = "unverified";
         await endExtensionCaptureSession(
             undefined,
             status.capture_enabled ? "participant_changed" : "capture_disabled",
             { controlOnly: true },
         );
+        if (captureStopFailed) {
+            // Retry the stop with the old participant. A later network error
+            // must not restore that participant's offline permission.
+            captureTokenRuntimeState.captureEnabled = false;
+            const { globalState } = getExtensionContext();
+            if (
+                globalState.get(CAPTURE_TOKEN_HASH_GLOBAL_KEY) === tokenHash &&
+                globalState.get(CAPTURE_SERVICE_BASE_GLOBAL_KEY) ===
+                    serviceBaseUrl &&
+                globalState.get(CAPTURE_PARTICIPANT_GLOBAL_KEY) ===
+                    captureTokenRuntimeState.participantId
+            ) {
+                await globalState.update(CAPTURE_ENABLED_GLOBAL_KEY, false);
+            }
+            return false;
+        }
         if (
             !(await captureTokenOperationStillCurrent(
                 snapshot,

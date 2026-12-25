@@ -87,10 +87,10 @@ function request(
     options,
     // The response handler used by the token verifier.
     respond,
-    // A minimal request with a successful status response.
+    // The response defaults to successful token validation.
 ) {
     const response = new EventEmitter();
-    response.statusCode = 200;
+    response.statusCode = service.statusCode ?? 200;
     respond(response);
     return {
         setTimeout: noop,
@@ -193,6 +193,7 @@ async function recording() {
         createOutputChannel: () => ({ appendLine: noop }),
         createStatusBarItem: () => ({ show: noop }),
         showInformationMessage: (message) => notifications.push(message),
+        showWarningMessage: (message) => notifications.push(message),
         showInputBox: () => "replacement",
         onDidChangeActiveTextEditor: (fn) => (listeners.focus = fn),
         onDidChangeTextEditorViewColumn: (fn) => (listeners.move = fn),
@@ -704,6 +705,79 @@ test("a failed native stop blocks credential changes until a confirmed stop", as
     bridge.failStop = false;
     await manage("Enter Capture Token");
     assert.equal(events.at(-1).user_id, "second");
+});
+
+test("a participant change requires a confirmed stop and fresh permission", async () => {
+    const {
+        service,
+        bridge,
+        manage,
+        storage,
+        participants,
+        notifications,
+        events,
+        b,
+        focus,
+        drain,
+        hold,
+        connections,
+    } = await recording();
+    const previous = events.length;
+    service.participant = "second";
+    bridge.failStop = true;
+    await manage("Validate Capture Token");
+    focus(b);
+    await drain();
+    assert.equal(participants.at(-1), "first");
+    assert.equal(storage.get("CodeChatEditor.Capture.CaptureEnabled"), false);
+    assert.equal(events.length, previous);
+    assert.ok(!notifications.includes("CodeChat capture token accepted."));
+    await manage("Show Current Capture State");
+    assert.match(notifications.at(-1), /waits for a valid portal token/i);
+
+    // A successful retry of the stop cannot restore the first participant's
+    // offline recording permission after the portal reassigned the token.
+    const before = connections.length;
+    const stop = hold("session_end");
+    bridge.failStop = false;
+    service.statusCode = 503;
+    const retry = manage("Validate Capture Token");
+    await stop.started;
+    assert.equal(events.at(-1).user_id, "first");
+    assert.equal(events.at(-1).data.capture_control_only, true);
+    assert.equal(connections.length, before);
+    stop.release();
+    await retry;
+    assert.equal(events.length, previous + 1);
+    assert.equal(participants.at(-1), "first");
+
+    service.statusCode = 200;
+    await manage("Validate Capture Token");
+    assert.equal(participants.at(-1), "second");
+    assert.equal(events[previous + 1].event_type, "session_start");
+    assert.equal(events[previous + 1].user_id, "second");
+    assert.equal(events.at(-1).file_path, "B.md");
+});
+
+test("a failed pause while validating cannot bypass the participant stop", async () => {
+    const { service, bridge, manage, participants, rows } = await recording();
+    service.participant = "second";
+    const pending = Promise.withResolvers();
+    service.started = Promise.withResolvers();
+    service.delay = pending.promise;
+    const validating = manage("Validate Capture Token");
+    await service.started.promise;
+    bridge.failStop = true;
+    await manage("Turn Record Study Events Off");
+    pending.resolve();
+    await validating;
+    await manage("Turn Record Study Events On");
+    assert.equal(participants.at(-1), "first");
+    assert.equal(rows("file_focus_changed").length, 1);
+    assert.equal(
+        rows("capture_settings_changed").at(-1).data.capture_active,
+        false,
+    );
 });
 
 test("a pause during replacement validation cannot use the old participant", async () => {
