@@ -76,6 +76,12 @@ can upload only when that token and service are available again. If VS Code
 fails to store or delete a token, Capture checks the stored credential and
 resumes when the token and your settings still permit recording.
 
+If the portal assigns your token to a different participant and Capture
+cannot confirm that the previous session stopped, recording stays off.
+Once the service is reachable, open **Manage CodeChat Editor Capture** and
+choose **Validate Capture Token** to retry. Check the capture status before
+continuing your work.
+
 Capture identifies files by a hash of the local path and does not inventory
 project files or open tabs. Edit events can contain text you insert, such as
 paths typed into a document or the full contents of a replacement file.

@@ -164,6 +164,15 @@ If the previous token is still valid and recording is allowed, recording
 restarts at the active editor. A different participant gets a new session
 ID and sequence counter.
 
+The portal can reassign a token while a status request is in flight.
+Before accepting a different participant, the extension waits for the
+previous session to stop, including any stop already queued by a pause.
+If the stop fails, the extension keeps the previous identity for the retry
+and disables its cached recording permission. Recording can resume only
+after a confirmed stop and a fresh status response permitting capture.
+If translation shuts down with a stop still queued, it cancels the wait
+for that connection. Cancellation counts as a failed stop.
+
 The extension snapshots the time and editor context before queuing a focus
 change. Segment durations measure elapsed time and may include idle time.
 The local server sends that timestamp as `client_event_time` when available
