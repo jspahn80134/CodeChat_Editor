@@ -25,11 +25,12 @@ Changelog
 
 * Capture schema v3 records changes to the active file or editor group, even
   when the user returns to a file before the preview refreshes.
-* Time documentation work separately for each file and link consecutive
-  segments across files. Closing a segment keeps study recording active.
-* Preserve event order during slow sends, stop recording promptly on consent
-  withdrawal, and keep each participant's files and timing separate when
-  changing tokens.
+* Link documentation segments and pane switches across gaps in editor focus.
+  Exclude those gaps from each file's documentation time.
+* Finish pending events under their original credentials before changing
+  tokens or services. Ignore workspace overrides and equivalent service URLs.
+* Preserve the source of consent changes, stop recording promptly on consent
+  withdrawal and recover recording after a failed token update or deletion.
 
 Version 0.3.2 -- 2026-Nov-09
 ----------------------------

@@ -73,5 +73,19 @@ These tests cover recording policy, file and editor group changes, and the
 timing of documentation segments across files. The listener tests simulate
 VS Code, token verification and the local bridge. Delayed responses exercise
 event order, consent withdrawal, pause and resume, and participant changes.
+They cover configuration callbacks before and after a command returns,
+failed SecretStorage operations and token changes in another window.
 Run `./bt build` and then `./bt test` from the repository root to include
-the Rust and browser integration tests.
+the Rust and browser integration tests. The native stop test holds the
+translation queue and checks that pending rows retain the old service.
+
+### CaptureWebService compatibility
+
+The upload contract uses a positive integer `schema_version` and snake_case
+event names. The Rust batch test checks schema 3 and `file_focus_changed`
+with and without a file hash. For deployment verification, use an authorized
+test identity in a test environment. Check that the status endpoint allows
+capture, then submit a synthetic focus batch to `POST /v1/capture/events`.
+Expect HTTP 202 and an accepted count matching the batch. A successful
+health check alone does not exercise event validation. Keep study credentials
+and real file contents out of test fixtures.

@@ -65,9 +65,16 @@ for this token-bearing endpoint. Token-bearing service requests must use HTTPS,
 except for localhost development endpoints.
 
 While recording, Capture logs `file_focus_changed` when you switch files or
-editor groups, even if you only read a file. Moving directly between two
-documentation files starts a new timing segment for the second file. A shared
-episode ID links both segments.
+editor groups, even if you only read a file. Each documentation file has its
+own timing segment. When VS Code reports no active text editor, timing stops.
+Returning to documentation starts another segment in the same episode.
+Switching to code or stopping recording ends the episode.
+
+Pausing or withdrawing consent discards the open segment. Changing a token
+while recording closes the segment under the original token. Pending events
+can upload only when that token and service are available again. If VS Code
+fails to store or delete a token, Capture checks the stored credential and
+resumes when the token and your settings still permit recording.
 
 Capture identifies files by a hash of the local path and does not inventory
 project files or open tabs. Edit events can contain text you insert, such as

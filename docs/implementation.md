@@ -133,20 +133,36 @@ When VS Code reports no active text editor, the event has no file hash.
 `switch_pane` records transitions between documentation and code, which can
 also occur within one file.
 
-Moving directly from documentation in A to documentation in B ends A's
+Moving from documentation in A to documentation in B ends A's
 `doc_session` and starts a segment for B. Both share an `activity_episode_id`.
-The first `segment_index` is zero and each file change increments it.
-Changing only the editor group leaves the segment running. Moving to code
-or losing the active text editor ends the episode. Ending a documentation
-segment keeps recording active. Pausing recording or withdrawing consent
-discards any open segment without uploading a new duration.
+The first `segment_index` is zero. Changing only the editor group leaves the
+segment running. VS Code can report a missing text editor between ordinary
+tabs or while a panel has focus. That closes the segment immediately. The
+next documentation segment increments the index, even on return to the same
+file. Time with no editor belongs to neither segment. A return to code emits
+one `switch_pane` from documentation and ends the episode. A recording stop
+clears this context.
 
 Study commands and reflection events follow earlier file changes in the
-extension's send queue. Pausing invalidates pending activity. Withdrawing
-consent signals the local server before checking token status over HTTP.
-Replacing a token stops the old recording before the new credentials are
-stored. A different participant gets a new session ID and sequence counter,
-and recording resumes with the editor that is active after verification.
+extension's send queue. Pausing or withdrawing consent invalidates pending
+activity and discards the open segment. The audit disables translated writes
+before any HTTP check. A command and its configuration notification share
+one audit, even when the notification arrives first. Direct settings edits
+use `changed_by: settings_ui`.
+
+When recording is allowed, replacing or clearing the token, detecting a
+credential change in another window, or changing the effective service URL
+closes the segment and outer session under the old identity. The native
+bridge waits for the translation task to process the outer stop after all
+earlier events. This confirms local processing. Upload runs separately, and
+pending records still require their original token and service. An ignored
+workspace edit or equivalent normalized URL leaves the session intact.
+
+After a failed SecretStorage write or deletion, the extension reads the
+stored token again and reconciles recording with the current settings.
+If the previous token is still valid and recording is allowed, recording
+restarts at the active editor. A different participant gets a new session
+ID and sequence counter.
 
 The extension snapshots the time and editor context before queuing a focus
 change. Segment durations measure elapsed time and may include idle time.

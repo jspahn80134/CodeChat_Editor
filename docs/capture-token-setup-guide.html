@@ -476,7 +476,11 @@
       <ul>
         <li>While recording, Capture logs changes to the active file or editor
           group, even when you only read a file. It times documentation work
-          separately for each file and links consecutive visits.</li>
+          separately for each file and links consecutive visits. Time when
+          VS Code reports no active text editor is excluded.</li>
+        <li>Pausing or withdrawing consent discards the open timing segment.
+          Changing a token while recording closes the segment under the
+          original token.</li>
         <li>Capture identifies files by a hash of the local path. It does
           not collect a list of project files or open tabs.</li>
         <li>Recorded edits can include inserted or changed lines of code and
