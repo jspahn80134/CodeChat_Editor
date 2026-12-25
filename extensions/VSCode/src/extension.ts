@@ -270,6 +270,10 @@ interface CaptureServiceStatusResponse {
 }
 
 interface CaptureTokenRuntimeState {
+    // Other windows share storage, but each has its own Rust upload worker.
+    // Compare credentials against the identity verified in this window.
+    tokenHash?: string;
+    serviceBaseUrl?: string;
     tokenStatus: CaptureTokenUiStatus;
     participantId: string;
     instanceId: string;
@@ -351,13 +355,21 @@ let capture_status_timer: NodeJS.Timeout | undefined;
 // without double-logging when a command and VS Code's configuration event both
 // observe the same transition.
 let lastCaptureSettings: StudySettings | undefined;
+// VS Code can notify listeners before the command's config.update resolves.
+// Only the matching consent transition belongs to that command.
+let pendingConsentCommand:
+    { enabled: boolean; apply: () => Promise<void> } | undefined;
+let lastCaptureServiceUrl: string | undefined;
+// Keep the old identity valid for already queued sends while preventing a
+// concurrent settings change from opening a session under those credentials.
+let closingCaptureCredentials = false;
+let captureStopFailed = false;
 // Token mutations are authoritative. They cancel refresh/status work, but
 // refreshes must never cancel an enter or clear mutation.
 let captureTokenMutationGeneration = 0;
 let captureTokenRefreshGeneration = 0;
 // Serialize token work so SecretStorage, persisted identity, and runtime state
-// writes happen in a predictable order. Clear still invalidates immediately so
-// it can stop Rust uploads ASAP.
+// writes happen in a predictable order.
 let captureTokenOperationQueue: Promise<void> = Promise.resolve();
 
 // Language IDs that we treat as "documentation" for the dissertation metrics.
@@ -396,6 +408,19 @@ function captureServiceBaseUrl(): string {
         inspected,
         CAPTURE_SERVICE_DEFAULT_BASE_URL,
     );
+}
+
+function effectiveCaptureServiceUrl(
+    // Resolve only the trusted application setting.
+    requested = captureServiceBaseUrl(),
+    // Invalid settings have no usable endpoint.
+): string | undefined {
+    try {
+        return normalizeCaptureServiceBaseUrl(requested);
+    } catch {
+        // An invalid URL disables the service. Validation reports the reason.
+        return undefined;
+    }
 }
 
 function captureTokenStatusLabel(status: CaptureTokenUiStatus): string {
@@ -563,12 +588,43 @@ function captureIsRecording(): boolean {
     return captureDisabledReason(loadStudySettings()) === undefined;
 }
 
-async function updateCaptureSetting(
-    name: string,
-    value: string | boolean,
+async function updateCaptureConsent(
+    // Target value of the persisted consent setting.
+    enabled: boolean,
+    // The combined command starts recording with the same audit row.
+    record = false,
+    // Complete the transition even if the host omits its notification.
 ): Promise<void> {
     const config = vscode.workspace.getConfiguration("CodeChatEditor.Capture");
-    await config.update(name, value, vscode.ConfigurationTarget.Global);
+    const previous = loadStudySettings();
+    let transition: Promise<void> | undefined;
+    const command = {
+        enabled,
+        apply: () => {
+            if (transition === undefined) {
+                if (record) sessionRecordStudyEvents = true;
+                transition = reconcileCaptureSettings(
+                    record
+                        ? "manage_capture_give_consent_and_record"
+                        : "manage_capture_consent_enabled",
+                    previous,
+                );
+            }
+            return transition;
+        },
+    };
+    pendingConsentCommand = command;
+    try {
+        await config.update(
+            "ConsentEnabled",
+            enabled,
+            vscode.ConfigurationTarget.Global,
+        );
+        await command.apply();
+    } finally {
+        if (pendingConsentCommand === command)
+            pendingConsentCommand = undefined;
+    }
 }
 
 function getExtensionContext(): vscode.ExtensionContext {
@@ -596,14 +652,7 @@ function loadPersistedCaptureIdentity(context: vscode.ExtensionContext): void {
     const storedBaseUrl = optionalString(
         context.globalState.get(CAPTURE_SERVICE_BASE_GLOBAL_KEY),
     );
-    let currentBaseUrl: string | undefined;
-    try {
-        currentBaseUrl = normalizeCaptureServiceBaseUrl(
-            captureServiceBaseUrl(),
-        );
-    } catch {
-        currentBaseUrl = undefined;
-    }
+    const currentBaseUrl = effectiveCaptureServiceUrl();
     if (storedBaseUrl === undefined || storedBaseUrl !== currentBaseUrl) {
         captureTokenRuntimeState = {
             ...captureTokenRuntimeState,
@@ -619,6 +668,10 @@ function loadPersistedCaptureIdentity(context: vscode.ExtensionContext): void {
     );
     captureTokenRuntimeState = {
         ...captureTokenRuntimeState,
+        tokenHash: optionalString(
+            context.globalState.get(CAPTURE_TOKEN_HASH_GLOBAL_KEY),
+        ),
+        serviceBaseUrl: storedBaseUrl,
         participantId:
             optionalString(
                 context.globalState.get(CAPTURE_PARTICIPANT_GLOBAL_KEY),
@@ -876,6 +929,8 @@ async function applyCaptureServiceStatus(
     }
     if (!captureTokenOperationSnapshotIsCurrent(snapshot)) return false;
     captureTokenRuntimeState = {
+        tokenHash,
+        serviceBaseUrl,
         tokenStatus: status.capture_enabled ? "accepted" : "capture_disabled",
         participantId: status.participant_id,
         instanceId: status.instance_id,
@@ -977,16 +1032,10 @@ async function captureTokenOperationStillCurrent(
         const token = await getStoredCaptureToken();
         storedTokenHash = token === undefined ? undefined : hashText(token);
     }
-    let currentBaseUrl: string | undefined;
-    if (expectedBaseUrl !== undefined) {
-        try {
-            currentBaseUrl = normalizeCaptureServiceBaseUrl(
-                captureServiceBaseUrl(),
-            );
-        } catch {
-            currentBaseUrl = undefined;
-        }
-    }
+    const currentBaseUrl =
+        expectedBaseUrl === undefined
+            ? undefined
+            : effectiveCaptureServiceUrl();
     return captureTokenSnapshotStillCurrent(
         snapshot,
         captureTokenMutationGeneration,
@@ -1032,12 +1081,47 @@ async function refreshCaptureTokenState(
 }
 
 async function refreshCaptureTokenStateInner(
+    // The serialized operation that owns this identity check.
     operationSnapshot: CaptureTokenCurrentnessSnapshot,
+    // Show the participant the result of a requested validation.
     notify: boolean,
+    // Resolve after applying a still-current service response.
 ): Promise<void> {
     const token = await getStoredCaptureToken();
     if (!(await captureTokenOperationStillCurrent(operationSnapshot))) {
         return;
+    }
+
+    const requestedService = captureServiceBaseUrl();
+    const serviceChanged =
+        captureTokenRuntimeState.serviceBaseUrl !==
+        effectiveCaptureServiceUrl(requestedService);
+    const sameIdentity =
+        !serviceChanged &&
+        token !== undefined &&
+        captureTokenRuntimeState.tokenHash === hashText(token);
+    // A status check can span several file changes. Keep the previous
+    // decision only for the same verified credential and service.
+    if (
+        !sameIdentity ||
+        !loadStudySettings().tokenAccepted ||
+        captureStopFailed
+    ) {
+        await finishCaptureForCredentialChange(
+            serviceChanged ? "service_changed" : "credentials_changed",
+        );
+        if (!captureTokenOperationSnapshotIsCurrent(operationSnapshot)) return;
+    }
+    if (!sameIdentity) {
+        // Never send an audit for the old participant to a new service or
+        // token, even while waiting for the new status request.
+        captureTokenRuntimeState = {
+            participantId: "",
+            instanceId: "",
+            studyId: "",
+            captureEnabled: false,
+            tokenStatus: "unverified",
+        };
     }
 
     if (token === undefined) {
@@ -1056,9 +1140,7 @@ async function refreshCaptureTokenStateInner(
 
     let expectedBaseUrl: string;
     try {
-        expectedBaseUrl = normalizeCaptureServiceBaseUrl(
-            captureServiceBaseUrl(),
-        );
+        expectedBaseUrl = normalizeCaptureServiceBaseUrl(requestedService);
     } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         const configurationResult = await configureRustCaptureServiceIfCurrent(
@@ -1085,23 +1167,6 @@ async function refreshCaptureTokenStateInner(
     }
 
     const expectedTokenHash = hashText(token);
-    const context = getExtensionContext();
-    const sameIdentity =
-        context.globalState.get(CAPTURE_TOKEN_HASH_GLOBAL_KEY) ===
-            expectedTokenHash &&
-        context.globalState.get(CAPTURE_SERVICE_BASE_GLOBAL_KEY) ===
-            expectedBaseUrl;
-
-    // A status check can span several file changes. Keep the previous
-    // decision only for the same verified credential and service.
-    if (!sameIdentity || !loadStudySettings().tokenAccepted) {
-        captureTokenRuntimeState.tokenStatus = "unverified";
-        if (extensionCaptureSessionStarted) {
-            await endExtensionCaptureSession(undefined, "credentials_changed", {
-                controlOnly: true,
-            });
-        }
-    }
     const configurationResult = await configureRustCaptureServiceIfCurrent(
         operationSnapshot,
         token,
@@ -1133,13 +1198,6 @@ async function refreshCaptureTokenStateInner(
     if (!sameIdentity) {
         await clearPersistedCaptureIdentity();
         if (!(await isCurrent())) return;
-        captureTokenRuntimeState = {
-            ...captureTokenRuntimeState,
-            participantId: "",
-            instanceId: "",
-            studyId: "",
-            captureEnabled: false,
-        };
     }
 
     try {
@@ -1204,7 +1262,7 @@ async function refreshCaptureTokenStateInner(
 }
 
 interface CaptureSendOptions {
-    // Activity collected before a pause or token change cannot be replayed.
+    // Activity collected before an opt-out cannot be replayed.
     generation?: number;
     // All rows from a single observation share the same instant, even if an
     // earlier send delays delivery to the local server.
@@ -1218,17 +1276,19 @@ interface CaptureSendOptions {
     // Explicit active flag carried to the server so it can enable/disable
     // translation-generated write events.
     captureActive?: boolean;
-    // Audit rows for consent being turned off still need the participant ID
-    // that existed before the setting changed.
-    userId?: string;
 }
 
 // Helper to send a capture event to the Rust server.
 async function sendCaptureEvent(
+    // Event observed by the extension.
     eventType: CaptureEventType,
+    // Local path for hashing by the server.
     filePath?: string,
+    // Event-specific fields for the study.
     data: CaptureEventData = {},
+    // Recording policy and context captured at observation time.
     options: CaptureSendOptions = {},
+    // Outer stops wait for the local translation task.
 ): Promise<void> {
     if (
         options.generation !== undefined &&
@@ -1247,11 +1307,9 @@ async function sendCaptureEvent(
     }
     // Control-only messages may run after consent is off, so they must not
     // generate a fresh participant ID.
-    const participantId = options.userId
-        ? options.userId
-        : options.controlOnly
-          ? settings.participantId || "capture_control"
-          : settings.participantId;
+    const participantId = options.controlOnly
+        ? settings.participantId || "capture_control"
+        : settings.participantId;
     if (!options.controlOnly && participantId.length === 0) {
         captureLog(`capture skipped: ${eventType} (no verified capture token)`);
         updateCaptureStatusBar(
@@ -1307,16 +1365,19 @@ async function sendCaptureEvent(
         return;
     }
 
+    const outerStop = eventType === "session_end" && data.mode !== "doc";
     try {
         const messageId = await codeChatEditorServer.sendCaptureEvent(
             stringifyCapturePayload(payload),
         );
+        if (outerStop) captureStopFailed = false;
         captureFailureLogged = false;
         captureLog(
             `${options.controlOnly ? "capture control queued" : "capture queued"} message_id=${messageId}: ${capturePayloadSummary(payload)}`,
         );
         await refreshCaptureStatus();
     } catch (err) {
+        if (outerStop) captureStopFailed = true;
         reportCaptureFailure(err instanceof Error ? err.message : String(err));
     }
 }
@@ -1461,16 +1522,12 @@ async function setRecordStudyEvents(enabled: boolean): Promise<void> {
     }
 }
 
-async function setCaptureConsent(enabled: boolean): Promise<void> {
-    // Save the previous settings before updating so the audit event can record
-    // consent transitions, including consent being turned off.
-    const previousSettings = loadStudySettings();
-
-    await updateCaptureSetting("ConsentEnabled", enabled);
-    await reconcileCaptureSettings(
-        "manage_capture_consent_enabled",
-        previousSettings,
-    );
+async function setCaptureConsent(
+    // Value chosen in the Manage Capture menu.
+    enabled: boolean,
+    // Wait for the command's audit before reporting the new state.
+): Promise<void> {
+    await updateCaptureConsent(enabled);
 
     const updatedSettings = loadStudySettings();
     if (enabled && captureSettingsState(updatedSettings) === "recording") {
@@ -1489,26 +1546,22 @@ async function setCaptureConsent(enabled: boolean): Promise<void> {
 }
 
 async function giveConsentAndRecordStudyEvents(): Promise<void> {
-    // This command intentionally changes both user-facing settings together,
-    // then lets the common reconcile path emit one combined audit event.
-    const previousSettings = loadStudySettings();
-
-    await updateCaptureSetting("ConsentEnabled", true);
-    sessionRecordStudyEvents = true;
-    await reconcileCaptureSettings(
-        "manage_capture_give_consent_and_record",
-        previousSettings,
-    );
+    await updateCaptureConsent(true, true);
     vscode.window.showInformationMessage(
         "CodeChat capture consent is recorded and recording is on.",
     );
 }
 
 async function sendCaptureSettingsChangedEvent(
+    // Settings before the transition.
     previous: StudySettings,
+    // Settings as seen by the first observer of the change.
     current: StudySettings,
+    // The initiating command or a direct edit to Settings.
     changedBy: string,
+    // File active at the time of the change.
     filePath?: string,
+    // Resolve after the local bridge has received the audit.
 ): Promise<void> {
     // Only the consent and recording checkboxes are study-state transitions.
     // Other capture settings, such as path hashing, should not create audit
@@ -1524,11 +1577,9 @@ async function sendCaptureSettingsChangedEvent(
         return;
     }
 
-    // Prefer the current participant ID, but fall back to the previous value so
-    // turning consent off can still be attributed to the participant who opted
-    // out.
-    const participantId = current.participantId || previous.participantId;
-    if (participantId.length === 0) {
+    // Opting out leaves the verified participant in place. During a credential
+    // change, the previous participant may belong to a different service.
+    if (current.participantId.length === 0) {
         captureLog(
             `capture settings change skipped: ${changedSettings.join(",")} (no participant id)`,
         );
@@ -1556,8 +1607,8 @@ async function sendCaptureSettingsChangedEvent(
         },
         {
             ignoreCaptureSettings: true,
-            captureActive: currentState === "recording",
-            userId: participantId,
+            captureActive:
+                currentState === "recording" && !closingCaptureCredentials,
         },
     );
 }
@@ -1587,6 +1638,17 @@ async function reconcileCaptureSettings(
     // command may arrive while the first audit or stop is still in flight.
     // The audit immediately signals opt-out to translated writes in Rust.
     lastCaptureSettings = settings;
+    // A credential change can already have closed the local session while
+    // its send queue is draining. Withdrawal still cancels those rows, even
+    // if recording resumes before the blocked operation completes.
+    if (
+        !extensionCaptureSessionStarted &&
+        previous &&
+        ((previous.enabled && !settings.enabled) ||
+            (previous.consentEnabled && !settings.consentEnabled))
+    ) {
+        captureGeneration++;
+    }
     const audit = previous
         ? sendCaptureSettingsChangedEvent(
               previous,
@@ -1595,13 +1657,14 @@ async function reconcileCaptureSettings(
               filePath,
           )
         : undefined;
-    const transition = recording
-        ? startExtensionCaptureSession(active)
-        : extensionCaptureSessionStarted
-          ? endExtensionCaptureSession(filePath, changedBy, {
-                controlOnly: true,
-            })
-          : sendCaptureStopControl(filePath, changedBy);
+    let transition: Promise<void> | undefined;
+    if (recording) {
+        transition = startExtensionCaptureSession(active);
+    } else if (extensionCaptureSessionStarted) {
+        transition = endExtensionCaptureSession(filePath, changedBy, {
+            controlOnly: true,
+        });
+    }
     await Promise.all([audit, transition]);
     await refreshCaptureStatus();
 }
@@ -1620,8 +1683,31 @@ async function copyParticipantId(): Promise<void> {
     );
 }
 
+// Closing an outer session disables translated writes in Rust. Keep the old
+// service configured until Rust confirms processing the rows preceding it.
+async function finishCaptureForCredentialChange(
+    // Source of the change, recorded with the closing segment.
+    reason: string,
+    // Reject the credential switch if the local queue could not drain.
+): Promise<void> {
+    closingCaptureCredentials = true;
+    try {
+        if (captureStopFailed && !extensionCaptureSessionStarted) {
+            await sendCaptureStopControl(undefined, reason);
+        }
+        await endExtensionCaptureSession(undefined, reason);
+        if (captureStopFailed) {
+            throw new Error(
+                "Capture could not confirm the previous session ended.",
+            );
+        }
+    } finally {
+        captureTokenRuntimeState.tokenStatus = "unverified";
+        closingCaptureCredentials = false;
+    }
+}
+
 async function enterCaptureToken(): Promise<void> {
-    const previousSettings = loadStudySettings();
     const token = await vscode.window.showInputBox({
         title: "Enter CodeChat Capture Token",
         prompt: "Paste the portal-issued capture token.",
@@ -1633,77 +1719,59 @@ async function enterCaptureToken(): Promise<void> {
     if (token === undefined) {
         return;
     }
-    const operationSnapshot = beginCaptureTokenMutation();
-    const tokenText = token.trim();
-    let mutationApplied = false;
-    await enqueueCaptureTokenOperation(async () => {
-        if (!(await captureTokenOperationStillCurrent(operationSnapshot))) {
-            return;
-        }
-        // Stop the previous identity before replacing its credentials. The
-        // same editor may remain active throughout token verification.
-        await endExtensionCaptureSession(undefined, "token_replaced", {
-            controlOnly: true,
-        });
-        if (!captureTokenOperationSnapshotIsCurrent(operationSnapshot)) {
-            return;
-        }
-        await storeCaptureToken(tokenText);
-        if (!(await captureTokenOperationStillCurrent(operationSnapshot))) {
-            return;
-        }
-        captureTokenRuntimeState = {
-            ...captureTokenRuntimeState,
-            tokenStatus: "unverified",
-            lastError: undefined,
-        };
-        mutationApplied = true;
-    });
-    if (
-        mutationApplied &&
-        captureTokenOperationSnapshotIsCurrent(operationSnapshot)
-    ) {
-        await refreshCaptureTokenState(true);
-    }
-    await reconcileCaptureSettings(
-        "manage_capture_enter_token",
-        previousSettings,
-    );
+    await changeCaptureToken(token.trim());
 }
 
 async function clearCaptureToken(): Promise<void> {
-    const operationSnapshot = beginCaptureTokenMutation();
-    // Keep deletion, Rust reconfiguration, and runtime-state changes in one
-    // queue position so later refreshes cannot observe a partially-cleared
-    // token state.
+    await changeCaptureToken(undefined);
+}
+
+async function changeCaptureToken(
+    // Undefined requests deletion of the secret.
+    token: string | undefined,
+    // Keep storage, validation and recovery in one position in the queue.
+): Promise<void> {
+    const snapshot = beginCaptureTokenMutation();
+    const current = () => captureTokenOperationSnapshotIsCurrent(snapshot);
     await enqueueCaptureTokenOperation(async () => {
-        if (!(await captureTokenOperationStillCurrent(operationSnapshot))) {
-            return;
+        if (!current()) return;
+        const clearing = token === undefined;
+        const previous = loadStudySettings();
+        try {
+            await finishCaptureForCredentialChange(
+                clearing ? "token_cleared" : "token_replaced",
+            );
+            if (!current()) return;
+            let applied = false;
+            try {
+                if (clearing) await deleteStoredCaptureToken();
+                else await storeCaptureToken(token);
+                applied = true;
+            } finally {
+                // A rejected keyring operation can leave the original secret
+                // in force. Read what actually survived before restarting.
+                if (current()) {
+                    await refreshCaptureTokenStateInner(
+                        snapshot,
+                        applied && !clearing,
+                    );
+                }
+            }
+            if (clearing && current()) {
+                vscode.window.showInformationMessage(
+                    "CodeChat capture token cleared.",
+                );
+            }
+        } finally {
+            if (current()) {
+                await reconcileCaptureSettings(
+                    clearing
+                        ? "manage_capture_clear_token"
+                        : "manage_capture_enter_token",
+                    previous,
+                );
+            }
         }
-        await endExtensionCaptureSession(undefined, "token_cleared", {
-            controlOnly: true,
-        });
-        if (!captureTokenOperationSnapshotIsCurrent(operationSnapshot)) {
-            return;
-        }
-        await deleteStoredCaptureToken();
-        if (!(await captureTokenOperationStillCurrent(operationSnapshot))) {
-            return;
-        }
-        await clearPersistedCaptureIdentity();
-        if (!(await captureTokenOperationStillCurrent(operationSnapshot))) {
-            return;
-        }
-        const configurationResult = await configureRustCaptureServiceIfCurrent(
-            operationSnapshot,
-            undefined,
-        );
-        if (configurationResult === "stale") {
-            return;
-        }
-        captureTokenRuntimeState = captureTokenClearedState();
-        await reconcileCaptureSettings("manage_capture_clear_token");
-        vscode.window.showInformationMessage("CodeChat capture token cleared.");
     });
 }
 
@@ -1875,6 +1943,7 @@ async function startExtensionCaptureSession(
 ): Promise<void> {
     if (
         extensionCaptureSessionStarted ||
+        closingCaptureCredentials ||
         !captureTransportReady ||
         !captureIsRecording()
     ) {
@@ -1930,17 +1999,26 @@ async function endExtensionCaptureSession(
         });
     } else {
         queueActivityEffects(stopped.effects, observedAtMs);
-        queueCaptureOperation("session end", () =>
-            sendCaptureEvent(
+        const generation = captureGeneration;
+        queueCaptureOperation("session end", async () => {
+            // Opt-out can arrive during a credential change. Still wait for
+            // Rust to process the stop without spooling a final activity row.
+            if (generation !== captureGeneration || !captureIsRecording()) {
+                if (!extensionCaptureSessionStarted) {
+                    await sendCaptureStopControl(filePath, closedBy);
+                }
+                return;
+            }
+            await sendCaptureEvent(
                 "session_end",
                 filePath,
                 {
                     mode: "vscode_extension",
                     closed_by: closedBy,
                 },
-                { observedAtMs },
-            ),
-        );
+                { observedAtMs, generation },
+            );
+        });
     }
     await captureEventQueue;
 }
@@ -2180,6 +2258,7 @@ const load_native_module = (
 // CodeChat Editor Server instance or reveals the currently running one.
 export const activate = (context: vscode.ExtensionContext) => {
     extension_context = context;
+    lastCaptureServiceUrl = effectiveCaptureServiceUrl();
     loadPersistedCaptureIdentity(context);
     lastCaptureSettings = loadStudySettings();
     capture_output_channel =
@@ -2206,22 +2285,21 @@ export const activate = (context: vscode.ExtensionContext) => {
         vscode.workspace.onDidChangeConfiguration((event) => {
             if (event.affectsConfiguration("CodeChatEditor.Capture")) {
                 runCaptureTask("capture settings reconciliation", async () => {
-                    // Consent withdrawal must not wait for a network request.
-                    if (!loadStudySettings().consentEnabled) {
+                    const serviceUrl = effectiveCaptureServiceUrl();
+                    const serviceChanged = lastCaptureServiceUrl !== serviceUrl;
+                    lastCaptureServiceUrl = serviceUrl;
+                    const consentChanged = event.affectsConfiguration(
+                        "CodeChatEditor.Capture.ConsentEnabled",
+                    );
+                    if (!serviceChanged && !consentChanged) return;
+                    const command = pendingConsentCommand;
+                    const consent = loadStudySettings().consentEnabled;
+                    if (consentChanged && command?.enabled === consent) {
+                        pendingConsentCommand = undefined;
+                        await command.apply();
+                    } else if (!consent) {
+                        // Withdrawal must not wait for a network request.
                         await reconcileCaptureSettings("settings_ui");
-                    }
-                    if (
-                        event.affectsConfiguration(
-                            "CodeChatEditor.Capture.ServiceBaseUrl",
-                        )
-                    ) {
-                        await endExtensionCaptureSession(
-                            undefined,
-                            "service_changed",
-                            {
-                                controlOnly: true,
-                            },
-                        );
                     }
                     await refreshCaptureTokenState();
                     await reconcileCaptureSettings("settings_ui");
@@ -2571,6 +2649,7 @@ export const activate = (context: vscode.ExtensionContext) => {
                 );
                 captureFailureLogged = false;
                 captureTransportReady = false;
+                captureStopFailed = false;
                 extensionCaptureSessionStarted = false;
                 await refreshCaptureTokenState();
                 runCaptureTask("capture status refresh", refreshCaptureStatus);

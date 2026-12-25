@@ -25,6 +25,7 @@
 // -------
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
+import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -122,13 +123,37 @@ async function recording() {
     const service = {};
     const transport = { request: request.bind(null, service) };
     let token = "test-token";
+    const secrets = {
+        get: () => token,
+        store: (_key, value) => (token = value),
+        delete: () => (token = undefined),
+    };
     const settings = { ClientLocation: "browser", ConsentEnabled: true };
+    const notify = (key) =>
+        listeners.configuration({
+            affectsConfiguration: (section) =>
+                `CodeChatEditor.Capture.${key}`.startsWith(section),
+        });
+    const config = {
+        inspect: (key) => ({
+            globalValue: settings[key],
+            workspaceValue: settings.workspace?.[key],
+        }),
+        get: (key) => settings[key],
+        async update(key, value) {
+            settings[key] = value;
+            notify(key);
+            await setImmediate();
+        },
+    };
+    const connections = [];
     const bridge = {
         sendMessageOpened: noop,
         sendMessageCurrentFile: noop,
         getMessage: () => null,
-        configureCaptureService: noop,
-        clearCaptureToken: noop,
+        configureCaptureService: (url, value) =>
+            connections.push([events.length, url, value]),
+        clearCaptureToken: () => connections.push([events.length]),
         stopServer: noop,
         getCaptureStatus: () =>
             JSON.stringify({
@@ -145,6 +170,13 @@ async function recording() {
             // The local message ID, returned after any pending delay.
         ) {
             const event = JSON.parse(raw);
+            if (
+                bridge.failStop &&
+                event.data.mode === "vscode_extension" &&
+                event.event_type === "session_end"
+            ) {
+                throw new Error("stop not acknowledged");
+            }
             events.push(event);
             if (event.event_type === bridge.delay?.type) {
                 const { started, resume } = bridge.delay;
@@ -176,11 +208,7 @@ async function recording() {
         },
         workspace: {
             textDocuments: [a.document, b.document],
-            getConfiguration: () => ({
-                inspect: noop,
-                get: (key) => settings[key],
-                update: (key, value) => (settings[key] = value),
-            }),
+            getConfiguration: () => config,
             onDidChangeConfiguration: (fn) => (listeners.configuration = fn),
             onDidChangeTextDocument: (fn) => (listeners.change = fn),
             onDidSaveTextDocument: (fn) => (listeners.save = fn),
@@ -239,10 +267,7 @@ async function recording() {
                 storage.set(key, value);
             },
         },
-        secrets: {
-            get: () => token,
-            store: (_key, value) => (token = value),
-        },
+        secrets,
     });
     await commands["extension.codeChatEditorActivate"]();
     // Run the initial preview once to make A the last rendered editor. All
@@ -260,6 +285,12 @@ async function recording() {
         b,
         commands,
         settings,
+        storage,
+        bridge,
+        config,
+        notify,
+        secrets,
+        connections,
         service,
         notifications,
         participants,
@@ -469,6 +500,24 @@ test("a replacement token cannot inherit queued files or an open episode", async
     await replacing;
     at(250);
     await deactivate();
+    const first = events.filter((e) => e.user_id === "first");
+    assert.deepEqual(
+        first
+            .filter((e) => e.event_type === "doc_session")
+            .map((e) => [e.file_path, e.data.duration_ms]),
+        [
+            ["A.md", 100],
+            ["B.md", 100],
+        ],
+    );
+    assert.deepEqual(
+        first
+            .filter((e) => e.event_type === "session_end")
+            .map((e) => e.data.mode),
+        ["doc", "doc", "vscode_extension"],
+    );
+    assert.equal(first.at(-1).data.closed_by, "token_replaced");
+    assert.equal(first.at(-1).data.capture_active, false);
     const second = events.filter((e) => e.user_id === "second");
     assert.ok(second.every((e) => e.file_path !== "A.md"));
     assert.ok(
@@ -509,7 +558,248 @@ test("settings opt-out stops translated writes without waiting for HTTP", async 
     await setImmediate();
     await drain();
     assert.equal(stopped, false);
+    assert.equal(
+        rows("capture_settings_changed").at(-1).data.changed_by,
+        "settings_ui",
+    );
     assert.equal(rows("doc_session").length, 0);
+});
+
+test("consent commands keep their source when the callback runs before update returns", async () => {
+    const { manage, rows, drain, notify } = await recording();
+    await manage("Turn Consent Off");
+    await manage("Turn Record Study Events Off");
+    await manage("Give Consent and Record Study Events");
+    notify("ConsentEnabled");
+    await setImmediate();
+    await drain();
+    const audits = rows("capture_settings_changed").slice(1);
+    assert.deepEqual(
+        audits.map(({ data }) => [data.changed_by, data.changed_settings]),
+        [
+            ["manage_capture_consent_enabled", ["ConsentEnabled"]],
+            ["manage_capture_record_study_events", ["RecordStudyEvents"]],
+            [
+                "manage_capture_give_consent_and_record",
+                ["ConsentEnabled", "RecordStudyEvents"],
+            ],
+        ],
+    );
+});
+
+test("a failed consent command cannot label a later settings change", async () => {
+    const { config, settings, notify, manage, rows } = await recording();
+    config.update = () => {
+        throw new Error("settings write failed");
+    };
+    await assert.rejects(manage("Turn Consent Off"), /settings write failed/);
+    settings.ConsentEnabled = false;
+    notify("ConsentEnabled");
+    await setImmediate();
+    assert.equal(
+        rows("capture_settings_changed").at(-1).data.changed_by,
+        "settings_ui",
+    );
+});
+
+test("commands also audit once when the host delays its notification", async () => {
+    const { config, settings, notify, manage, rows } = await recording();
+    config.update = (key, value) => (settings[key] = value);
+    await manage("Turn Consent Off");
+    notify("ConsentEnabled");
+    await setImmediate();
+    assert.deepEqual(
+        rows("capture_settings_changed")
+            .slice(1)
+            .map((e) => e.data.changed_by),
+        ["manage_capture_consent_enabled"],
+    );
+});
+
+test("only effective service changes close the session and drain before reconfiguration", async () => {
+    const { at, rows, events, connections, settings, notify, drain } =
+        await recording();
+    const original = connections.at(-1)[1];
+    const initial = connections.length;
+    settings.workspace = { ServiceBaseUrl: "https://workspace.invalid" };
+    notify("ServiceBaseUrl");
+    await setImmediate();
+    settings.ServiceBaseUrl = original + "/v1/capture/status/";
+    notify("ServiceBaseUrl");
+    await setImmediate();
+    assert.equal(rows("session_end").length, 0);
+    assert.equal(connections.length, initial);
+    at(1200000);
+    settings.ServiceBaseUrl = "https://other.example/dev";
+    notify("ServiceBaseUrl");
+    await setImmediate();
+    await drain();
+    const [offset, service] = connections.at(-1);
+    assert.equal(service, settings.ServiceBaseUrl);
+    const end = events[offset - 1];
+    assert.equal(end.data.closed_by, "service_changed");
+    assert.equal(end.data.capture_active, false);
+    assert.equal(rows("doc_session")[0].data.duration_ms, 1200000);
+    assert.equal(rows("file_focus_changed").length, 2);
+});
+
+test("clearing a token delivers the open segment and pending saves to the old identity", async () => {
+    const { a, at, hold, listeners, manage, events, connections, rows } =
+        await recording();
+    const gate = hold("save");
+    listeners.save(a.document);
+    await gate.started;
+    listeners.save(a.document);
+    at(1200000);
+    const clearing = manage("Clear Capture Token");
+    await setImmediate();
+    gate.release();
+    await clearing;
+    const [offset] = connections.at(-1);
+    assert.deepEqual(
+        events
+            .slice(0, offset)
+            .slice(-5)
+            .map((e) => e.event_type),
+        ["save", "save", "doc_session", "session_end", "session_end"],
+    );
+    assert.equal(rows("doc_session")[0].data.duration_ms, 1200000);
+    assert.equal(events[offset - 1].data.closed_by, "token_cleared");
+    assert.equal(events[offset - 1].data.capture_active, false);
+    assert.ok(events.slice(0, offset).every((e) => e.user_id === "first"));
+});
+
+test("validation drains the old session after an external credential change", async () => {
+    const { secrets, storage, at, manage, events, connections } =
+        await recording();
+    at(300);
+    secrets.store("token", "replacement");
+    // A second window may have already validated the replacement.
+    storage.set(
+        "CodeChatEditor.Capture.TokenHash",
+        createHash("sha256").update("replacement").digest("hex"),
+    );
+    storage.set("CodeChatEditor.Capture.ServiceParticipantId", "second");
+    await manage("Validate Capture Token");
+    const [offset] = connections.at(-1);
+    const closing = events.slice(0, offset).slice(-3);
+    assert.deepEqual(
+        closing.map((e) => [e.event_type, e.user_id, e.data.closed_by]),
+        [
+            ["doc_session", "first", "credentials_changed"],
+            ["session_end", "first", "credentials_changed"],
+            ["session_end", "first", "credentials_changed"],
+        ],
+    );
+    assert.equal(events.at(-1).user_id, "second");
+});
+
+test("a failed native stop blocks credential changes until a confirmed stop", async () => {
+    const { secrets, bridge, manage, connections, events } = await recording();
+    const before = connections.length;
+    bridge.failStop = true;
+    await assert.rejects(manage("Enter Capture Token"), /could not confirm/);
+    assert.equal(secrets.get(), "test-token");
+    assert.equal(connections.length, before);
+    bridge.failStop = false;
+    await manage("Enter Capture Token");
+    assert.equal(events.at(-1).user_id, "second");
+});
+
+test("a pause during replacement validation cannot use the old participant", async () => {
+    const { service, manage, events, connections } = await recording();
+    const pending = Promise.withResolvers();
+    service.started = Promise.withResolvers();
+    service.delay = pending.promise;
+    const replacing = manage("Enter Capture Token");
+    await service.started.promise;
+    const [offset] = connections.at(-1);
+    await manage("Turn Record Study Events Off");
+    pending.resolve();
+    await replacing;
+    assert.ok(!events.slice(offset).some((e) => e.user_id === "first"));
+    assert.equal(events.at(-1).data.capture_active, false);
+});
+
+test("a pause during token replacement cancels stale activity even after resume", async () => {
+    const { a, b, listeners, hold, focus, manage, events, connections } =
+        await recording();
+    const gate = hold("save");
+    listeners.save(a.document);
+    await gate.started;
+    focus(b);
+    const replacing = manage("Enter Capture Token");
+    await setImmediate();
+    const before = connections.length;
+    const stop = hold("session_end");
+    const pause = manage("Turn Record Study Events Off");
+    await setImmediate();
+    const resume = manage("Turn Record Study Events On");
+    await setImmediate();
+    gate.release();
+    await stop.started;
+    await setImmediate();
+    assert.equal(connections.length, before);
+    stop.release();
+    await Promise.all([replacing, pause, resume]);
+    const first = events.filter((e) => e.user_id === "first");
+    assert.ok(!first.some((e) => e.event_type === "doc_session"));
+    assert.ok(
+        !first.some(
+            (e) =>
+                e.file_path === "B.md" && e.event_type === "file_focus_changed",
+        ),
+    );
+    assert.equal(events.at(-1).user_id, "second");
+});
+
+for (const [method, action] of [
+    ["store", "Enter Capture Token"],
+    ["delete", "Clear Capture Token"],
+]) {
+    test(`a failed token ${method} resumes the existing identity`, async () => {
+        const {
+            secrets,
+            manage,
+            focus,
+            b,
+            rows,
+            listeners,
+            drain,
+            notifications,
+        } = await recording();
+        secrets[method] = async () => {
+            throw new Error("keyring error");
+        };
+        await assert.rejects(manage(action), /keyring error/);
+        focus(b);
+        listeners.save(b.document);
+        await drain();
+        assert.deepEqual(
+            rows("file_focus_changed").map((e) => [e.user_id, e.file_path]),
+            [
+                ["first", "A.md"],
+                ["first", "A.md"],
+                ["first", "B.md"],
+            ],
+        );
+        assert.equal(rows("save").at(-1).user_id, "first");
+        assert.ok(!notifications.includes("CodeChat capture token cleared."));
+    });
+}
+
+test("a keyring that deletes before rejecting cannot restart the cleared token", async () => {
+    const { secrets, manage, b, focus, rows, drain } = await recording();
+    const remove = secrets.delete;
+    secrets.delete = async () => {
+        remove();
+        throw new Error("keyring error");
+    };
+    await assert.rejects(manage("Clear Capture Token"), /keyring error/);
+    focus(b);
+    await drain();
+    assert.equal(rows("file_focus_changed").length, 1);
+    assert.equal(rows("session_end").at(-1).data.capture_active, false);
 });
 
 test("resume during a pending pause starts a fresh recording", async () => {
