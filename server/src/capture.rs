@@ -220,6 +220,19 @@ pub struct CaptureEventWire {
     pub data: Option<serde_json::Value>,
 }
 
+impl CaptureEventWire {
+    /// Documentation boundaries leave the recording open for subsequent
+    /// translated writes. Older senders omit the mode on an outer stop.
+    pub(crate) fn ends_recording(&self) -> bool {
+        self.event_type == CaptureEventType::SessionEnd
+            && self
+                .data
+                .as_ref()
+                .and_then(|data| data.get("mode")?.as_str())
+                != Some("doc")
+    }
+}
+
 /// An invalid timestamp must not discard the rest of a capture event. The
 /// wire format remains an optional string for clients and generated bindings.
 mod client_event_time {
@@ -272,15 +285,7 @@ impl CaptureContext {
         // unless the extension explicitly changes it.
         match wire.event_type {
             CaptureEventType::SessionStart => self.active = true,
-            CaptureEventType::SessionEnd => {
-                let mode = wire
-                    .data
-                    .as_ref()
-                    .and_then(|data| data.get("mode")?.as_str());
-                if mode != Some("doc") {
-                    self.active = false;
-                }
-            }
+            CaptureEventType::SessionEnd if wire.ends_recording() => self.active = false,
             _ => {}
         }
         if !wire.user_id.trim().is_empty() {
@@ -1880,6 +1885,43 @@ mod tests {
     #[test]
     fn default_capture_schema_version_is_three() {
         assert_eq!(DEFAULT_CAPTURE_SCHEMA_VERSION, 3);
+    }
+
+    #[test]
+    fn capture_batch_uses_schema_three_for_focus_with_and_without_a_file() {
+        let spool = assert_fs::TempDir::new().unwrap();
+        let mut cfg = capture_service_config("test-token", 1);
+        cfg.participant_id = Some("8c59f8f4-6a4b-4700-b5ad-9de673d4044f".into());
+        cfg.instance_id = Some("b0eb3c55-4aca-4378-9307-6c2fa4a77365".into());
+        let status = Arc::new(Mutex::new(CaptureStatus::starting(spool.path().into())));
+        for file in [Some("notes.md"), None] {
+            let wire: CaptureEventWire = serde_json::from_value(json!({
+                "schema_version": 3,
+                "user_id": cfg.participant_id,
+                "session_id": "focus-session",
+                "event_source": "vscode_extension",
+                "event_type": "file_focus_changed",
+                "file_path": file,
+                "data": { "focused": file.is_some() },
+            }))
+            .unwrap();
+            append_spool_event(spool.path(), &wire.into(), cfg.spool_identity()).unwrap();
+        }
+        let NextBatch::Batch(batch) = build_next_batch(spool.path(), &cfg, &status) else {
+            panic!("expected a focus batch");
+        };
+        let body: serde_json::Value = serde_json::from_slice(&batch.body).unwrap();
+        assert_eq!(body["schema_version"], 3);
+        let events = body["events"].as_array().unwrap();
+        assert_eq!(events.len(), 2);
+        for event in events {
+            assert_eq!(event["schema_version"], 3);
+            assert_eq!(event["event_type"], "file_focus_changed");
+            assert_eq!(event["user_id"], body["participant_id"]);
+            assert!(event.get("file_path").is_none());
+        }
+        assert_eq!(events[0]["file_hash"], hash_capture_path("notes.md"));
+        assert!(events[1].get("file_hash").is_none());
     }
 
     #[test]

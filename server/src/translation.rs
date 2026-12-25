@@ -421,11 +421,22 @@ pub async fn translation_task(
                             // the translation-layer context used for future
                             // server-classified write events.
                             let control_only = capture_control_only(&capture_event);
+                            let ends_recording = capture_event.ends_recording();
                             tt.capture_context.update_from_wire(&capture_event);
                             if control_only {
                                 debug!("Updated capture context from control-only IDE event.");
                             } else {
                                 let _ = log_capture_event(&app_state, *capture_event);
+                            }
+                            // The FIFO has now applied all preceding events
+                            // under the old credentials. The extension may be
+                            // awaiting this stop inside its reply loop.
+                            if ends_recording {
+                                let key = (connection_id.clone(), ide_message.id.to_bits());
+                                let done = app_state.capture_stops.lock().unwrap().remove(&key);
+                                if let Some(done) = done {
+                                    let _ = done.send(());
+                                }
                             }
                             send_response(&tt.to_ide_tx, ide_message.id, Ok(ResultOkTypes::Void)).await;
                         },

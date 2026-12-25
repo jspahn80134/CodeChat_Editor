@@ -58,9 +58,10 @@ use tokio::{
     sync::{
         Mutex,
         mpsc::{self, Receiver, Sender},
+        oneshot,
     },
     task::JoinHandle,
-    time::sleep,
+    time::{sleep, timeout},
 };
 
 // ### Local
@@ -98,6 +99,7 @@ async fn start_server(
 // since only Rust should use them.
 pub struct CodeChatEditorServer {
     app_state: WebAppState,
+    connection_id: String,
     server_handle: ServerHandle,
     from_ide_tx: Sender<EditorMessage>,
     to_ide_rx: Arc<Mutex<Receiver<EditorMessage>>>,
@@ -105,6 +107,23 @@ pub struct CodeChatEditorServer {
     pending_messages: Arc<Mutex<HashMap<u64, JoinHandle<()>>>>,
     expired_messages_tx: Sender<f64>,
     expired_messages_rx: Arc<Mutex<Receiver<f64>>>,
+}
+
+/// Forget a pending stop if the native call is cancelled, times out or
+/// encounters a closed queue before translation acknowledges the message.
+struct PendingCaptureStop<'a> {
+    app_state: &'a WebAppState,
+    key: (String, u64),
+}
+
+impl Drop for PendingCaptureStop<'_> {
+    fn drop(&mut self) {
+        self.app_state
+            .capture_stops
+            .lock()
+            .unwrap()
+            .remove(&self.key);
+    }
 }
 
 impl CodeChatEditorServer {
@@ -156,6 +175,7 @@ impl CodeChatEditorServer {
         let (expired_messages_tx, expired_messages_rx) = mpsc::channel(100);
         Ok(CodeChatEditorServer {
             app_state,
+            connection_id,
             server_handle,
             from_ide_tx: websocket_queues.from_websocket_tx,
             to_ide_rx: Arc::new(Mutex::new(websocket_queues.to_websocket_rx)),
@@ -206,6 +226,16 @@ impl CodeChatEditorServer {
         }
     }
 
+    async fn next_message_id(
+        &self,
+        // The next unused transport ID for this IDE connection.
+    ) -> f64 {
+        let mut id = self.current_id.lock().await;
+        let old_id = *id;
+        *id += MESSAGE_ID_INCREMENT;
+        old_id
+    }
+
     // Send the provided message contents; add in an ID and add this to the list
     // of pending messages. This produces a timeout if a matching `Result`
     // message isn't received with the timeout.
@@ -213,13 +243,7 @@ impl CodeChatEditorServer {
         &self,
         editor_message_contents: EditorMessageContents,
     ) -> std::io::Result<f64> {
-        // Get and update the current ID.
-        let id = {
-            let mut id = self.current_id.lock().await;
-            let old_id = *id;
-            *id += MESSAGE_ID_INCREMENT;
-            old_id
-        };
+        let id = self.next_message_id().await;
         // Build the resulting message to send.
         let editor_message = EditorMessage {
             id,
@@ -266,10 +290,40 @@ impl CodeChatEditorServer {
 
     pub async fn send_capture_event(
         &self,
+        // Snapshot of the event observed by the IDE.
         capture_event: CaptureEventWire,
+        // The transport ID, also present in the normal Result message.
     ) -> std::io::Result<f64> {
-        self.send_message_timeout(EditorMessageContents::Capture(Box::new(capture_event)))
-            .await
+        let ends_recording = capture_event.ends_recording();
+        let message = EditorMessageContents::Capture(Box::new(capture_event));
+        if !ends_recording {
+            return self.send_message_timeout(message).await;
+        }
+
+        // Only the outer stop allows the IDE to change the service or token.
+        // A successful enqueue alone leaves translation free to spool earlier
+        // messages under those new credentials. Wait for the stop directly
+        // instead of consuming Result messages intended for the IDE.
+        let id = self.next_message_id().await;
+        let pending = PendingCaptureStop {
+            app_state: &self.app_state,
+            key: (self.connection_id.clone(), id.to_bits()),
+        };
+        let (done, processed) = oneshot::channel();
+        self.app_state
+            .capture_stops
+            .lock()
+            .unwrap()
+            .insert(pending.key.clone(), done);
+        timeout(REPLY_TIMEOUT_MS, async {
+            self.send_message_raw(EditorMessage { id, message }).await?;
+            processed
+                .await
+                .map_err(|_| std::io::Error::other("Capture stop cancelled"))?;
+            Ok(id)
+        })
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "Capture stop timed out"))?
     }
 
     #[must_use]
@@ -387,5 +441,100 @@ impl CodeChatEditorServer {
         for (_id, join_handle) in self.pending_messages.lock().await.drain() {
             join_handle.abort();
         }
+    }
+}
+
+// Tests
+// -----
+#[cfg(test)]
+mod tests {
+    use std::{fs, mem, pin::pin};
+
+    use futures::FutureExt;
+    use serde_json::{Value, json};
+    use tokio::sync::mpsc;
+
+    use super::{CodeChatEditorServer, EditorMessageContents, REPLY_TIMEOUT_MS, webserver};
+    use crate::capture::CaptureEventWire;
+
+    fn session_end(
+        // Either a documentation boundary or an outer stop.
+        data: &Value,
+        // A synthetic event without a participant token or file contents.
+    ) -> CaptureEventWire {
+        serde_json::from_value(json!({
+            "user_id": "participant",
+            "event_type": "session_end",
+            "data": data,
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn capture_stop_waits_for_translation_without_reading_ide_replies() {
+        webserver::set_root_path(&webserver::test_root_path()).unwrap();
+        let spool = assert_fs::TempDir::new().unwrap();
+        let mut server = CodeChatEditorServer::new_with_capture_spool(spool.path()).unwrap();
+        server.send_message_opened(true).await.unwrap();
+        server.get_message_timeout(REPLY_TIMEOUT_MS).await.unwrap();
+        let html = server.get_message_timeout(REPLY_TIMEOUT_MS).await.unwrap();
+        assert!(matches!(html.message, EditorMessageContents::ClientHtml(_)));
+        server.send_result(html.id, None).await.unwrap();
+        server
+            .configure_capture_service("https://old.invalid", None)
+            .unwrap();
+
+        // Hold the IDE queue so completion cannot depend on scheduler timing.
+        let (tx, mut held) = mpsc::channel(3);
+        let translator = mem::replace(&mut server.from_ide_tx, tx);
+        let doc = server.send_capture_event(session_end(&json!({"mode": "doc"})));
+        let doc_id = doc.now_or_never().expect("queued").unwrap();
+        let mut ids = vec![doc_id];
+        for control_only in [false, true] {
+            let mut stop = pin!(server.send_capture_event(session_end(&json!({
+                "mode": "vscode_extension",
+                "capture_active": false,
+                "capture_control_only": control_only
+            }))));
+            assert!(futures::poll!(&mut stop).is_pending());
+            while let Ok(message) = held.try_recv() {
+                translator.send(message).await.unwrap();
+            }
+            ids.push(stop.await.unwrap());
+        }
+        server
+            .configure_capture_service("https://new.invalid", None)
+            .unwrap();
+        let rows = fs::read_dir(spool.path())
+            .unwrap()
+            .map(|row| row.unwrap().path())
+            .filter(|path| path.is_file())
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            let record: Value = serde_json::from_slice(&fs::read(row).unwrap()).unwrap();
+            assert_eq!(
+                record["identity"]["service_base_url"],
+                "https://old.invalid"
+            );
+            assert_ne!(record["event"]["data"]["capture_control_only"], true);
+        }
+        // The extension's message loop still receives every Result in order.
+        for id in ids {
+            let reply = server.get_message_timeout(REPLY_TIMEOUT_MS).await.unwrap();
+            assert_eq!(reply.id, id);
+            assert!(matches!(
+                reply.message,
+                EditorMessageContents::Result(Ok(_))
+            ));
+        }
+        // Abandoned native calls and closed transports leave no waiters.
+        let stop = || server.send_capture_event(session_end(&json!({})));
+        assert!(stop().now_or_never().is_none());
+        assert!(server.app_state.capture_stops.lock().unwrap().is_empty());
+        drop(held);
+        assert!(stop().await.is_err());
+        assert!(server.app_state.capture_stops.lock().unwrap().is_empty());
+        server.stop_server().await;
     }
 }

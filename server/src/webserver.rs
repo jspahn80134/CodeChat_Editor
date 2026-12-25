@@ -429,6 +429,9 @@ pub struct AppState {
     credentials: Option<Credentials>,
     // Added to support capture - JDS - 11/2025
     pub capture: Option<EventCapture>,
+    /// The native IDE waits for translation before replacing credentials.
+    /// Websocket peers can reuse a transport ID on a different connection.
+    pub(crate) capture_stops: Mutex<HashMap<(String, u64), oneshot::Sender<()>>>,
     /// A hash of project path to Cache.
     pub cache: CacheMap,
 }
@@ -1711,6 +1714,7 @@ fn make_app_data_with_capture_spool(
         connection_id: Mutex::new(HashSet::new()),
         credentials,
         capture,
+        capture_stops: Mutex::new(HashMap::new()),
         // There are no connections yet; `translation_task` resizes this as
         // they come and go.
         cache: Arc::new(Mutex::new(LruCache::new(cache_map_capacity(0)))),
