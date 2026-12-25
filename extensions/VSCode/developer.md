@@ -75,9 +75,14 @@ VS Code, token verification and the local bridge. Delayed responses exercise
 event order, consent withdrawal, pause and resume, and participant changes.
 They cover configuration callbacks before and after a command returns,
 failed SecretStorage operations and token changes in another window.
-Run `./bt build` and then `./bt test` from the repository root to include
-the Rust and browser integration tests. The native stop test holds the
-translation queue and checks that pending rows retain the old service.
+
+For the Rust and browser integration tests, follow the
+[source build instructions](../../docs/design.md#to-build-from-source).
+On a fresh checkout, run `./bt install` from the repository root to install
+the client dependencies and test tools, including `cargo-nextest`. Then run
+`./bt build` and `./bt test` from the same directory. The native stop test
+holds the translation queue and checks that pending rows retain the old
+service.
 
 ### CaptureWebService compatibility
 
