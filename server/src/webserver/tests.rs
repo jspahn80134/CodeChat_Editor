@@ -48,6 +48,53 @@ const PATH_PREFIX: &[&str] = &["fw", "fsc"];
 const URL_PREFIX: &str = "/fw/fsc";
 const CONNECTION_ID: &str = "dummy_connection_id";
 
+#[tokio::test]
+async fn capture_shutdown_cancels_stops_only_for_the_closed_connection() {
+    use crate::translation::{create_translation_queues, translation_task};
+    use tokio::sync::oneshot::{self, error::TryRecvError};
+
+    let spool = assert_fs::TempDir::new().unwrap();
+    let app = super::make_app_data_with_capture_spool(None, spool.path());
+    let queues = create_translation_queues(CONNECTION_ID.into(), &app).unwrap();
+    let id = 42.0_f64;
+    let (done, mut discarded) = oneshot::channel();
+    let (other, mut unaffected) = oneshot::channel();
+    {
+        let mut pending = app.capture_stops.lock().unwrap();
+        pending.insert((CONNECTION_ID.into(), id.to_bits()), done);
+        pending.insert(("other".into(), id.to_bits()), other);
+    }
+    let stop = serde_json::from_value(serde_json::json!({
+        "user_id": "participant", "event_type": "session_end"
+    }))
+    .unwrap();
+    app.ide_queues.lock().unwrap()[CONNECTION_ID]
+        .from_websocket_tx
+        .try_send(super::EditorMessage {
+            id,
+            message: super::EditorMessageContents::Capture(Box::new(stop)),
+        })
+        .unwrap();
+
+    // Enter shutdown with the stop still queued. Keep the app alive as the
+    // native caller does and check cancellation without waiting for a timeout.
+    translation_task(
+        String::new(),
+        CONNECTION_ID.into(),
+        PATH_PREFIX,
+        app.clone(),
+        true,
+        false,
+        queues.to_ide_tx,
+        queues.from_ide_rx,
+        queues.to_client_tx,
+        queues.from_client_rx,
+    )
+    .await;
+    assert_eq!(discarded.try_recv(), Err(TryRecvError::Closed));
+    assert_eq!(unaffected.try_recv(), Err(TryRecvError::Empty));
+}
+
 #[test]
 fn test_url_to_path() {
     let (temp_dir, test_dir) = prep_test_dir!();

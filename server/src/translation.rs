@@ -626,6 +626,15 @@ pub async fn translation_task(
     from_ide_rx.close();
     from_client_rx.close();
 
+    // No further IDE stops can be processed on this connection. Drop their
+    // senders so native callers see cancellation immediately, even when the
+    // handshake failed before the translation loop started.
+    app_state
+        .capture_stops
+        .lock()
+        .unwrap()
+        .retain(|(connection, _), _| connection != &connection_id);
+
     // Drain any remaining messages after closing the queue.
     while let Some(m) = from_ide_rx.recv().await {
         warn!("Dropped queued message {}", dropped_message_summary(&m));
