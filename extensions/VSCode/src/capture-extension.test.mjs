@@ -326,7 +326,7 @@ test("a fast return to the rendered editor starts its next segment", async () =>
     );
 });
 
-test("focus loss and return to the same editor start a new episode", async () => {
+test("focus loss pauses timing and return links the next segment", async () => {
     const { a, focus, rows, drain } = await recording();
     focus(undefined);
     focus(a);
@@ -338,9 +338,45 @@ test("focus loss and return to the same editor start a new episode", async () =>
     assert.equal(back.file_path, "A.md");
     const starts = rows("session_start").filter((e) => e.data.mode === "doc");
     assert.equal(starts.length, 2);
-    assert.notEqual(
+    assert.equal(starts[1].data.segment_index, 1);
+    assert.equal(
         starts[0].data.activity_episode_id,
         starts[1].data.activity_episode_id,
+    );
+});
+
+test("a transient missing editor preserves file and pane transitions", async () => {
+    const { b, at, focus, rows, drain } = await recording();
+    const code = editor("main.rs");
+    code.document.languageId = "rust";
+    at(100);
+    focus(undefined);
+    at(500);
+    focus(b);
+    at(550);
+    focus(undefined);
+    at(600);
+    focus(code);
+    await drain();
+    const segments = rows("doc_session");
+    assert.deepEqual(
+        segments.map((e) => [
+            e.file_path,
+            e.data.segment_index,
+            e.data.duration_ms,
+        ]),
+        [
+            ["A.md", 0, 100],
+            ["B.md", 1, 50],
+        ],
+    );
+    assert.equal(
+        segments[0].data.activity_episode_id,
+        segments[1].data.activity_episode_id,
+    );
+    assert.deepEqual(
+        rows("switch_pane").map((e) => [e.data.from, e.data.to, e.file_path]),
+        [["doc", "code", "main.rs"]],
     );
 });
 

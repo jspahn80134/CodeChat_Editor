@@ -38,6 +38,12 @@ export interface CaptureActivityState {
     focusedFileKey?: string;
     editorGroupId?: number;
     docSegment?: CaptureDocSegment;
+    // A panel can take focus between text editors. Retain only the context
+    // needed to link the next pane, without keeping a file's timer running.
+    interruptedPane?: {
+        kind: "doc" | "code";
+        nextSegment?: Pick<CaptureDocSegment, "episodeId" | "segmentIndex">;
+    };
 }
 
 export interface CaptureActivityObservation {
@@ -136,8 +142,8 @@ export function transitionCaptureActivity(
         state.editorGroupId !== observation.editorGroupId;
     const focusContextChanged = fileChanged || editorGroupChanged;
 
-    let continuedEpisode:
-        { episodeId: string; segmentIndex: number } | undefined;
+    const previousPane = state.interruptedPane?.kind ?? state.activityKind;
+    let nextSegment = state.interruptedPane?.nextSegment;
     let docSegment = state.docSegment;
     if (
         docSegment !== undefined &&
@@ -149,12 +155,8 @@ export function transitionCaptureActivity(
               ? "switch_to_code"
               : "activity_change";
         effects.push(endDocSegment(docSegment, observation.nowMs, closedBy));
-        if (
-            fileChanged &&
-            state.activityKind === "doc" &&
-            observation.kind === "doc"
-        ) {
-            continuedEpisode = {
+        if (observation.kind !== "code") {
+            nextSegment = {
                 episodeId: docSegment.episodeId,
                 segmentIndex: docSegment.segmentIndex + 1,
             };
@@ -177,14 +179,14 @@ export function transitionCaptureActivity(
     }
 
     if (
-        isDocOrCode(state.activityKind) &&
+        isDocOrCode(previousPane) &&
         isDocOrCode(observation.kind) &&
-        observation.kind !== state.activityKind
+        observation.kind !== previousPane
     ) {
         effects.push({
             type: "switch_pane",
             filePath: observation.filePath,
-            from: state.activityKind,
+            from: previousPane,
             to: observation.kind,
         });
     }
@@ -195,7 +197,7 @@ export function transitionCaptureActivity(
         observation.filePath !== undefined &&
         observation.fileKey !== undefined
     ) {
-        const episode = continuedEpisode ?? {
+        const episode = nextSegment ?? {
             episodeId: createEpisodeId(),
             segmentIndex: 0,
         };
@@ -222,6 +224,10 @@ export function transitionCaptureActivity(
             focusedFileKey: observation.fileKey,
             editorGroupId: observation.editorGroupId,
             docSegment,
+            interruptedPane:
+                observation.kind === "other" && isDocOrCode(previousPane)
+                    ? { kind: previousPane, nextSegment }
+                    : undefined,
         },
         effects,
     };

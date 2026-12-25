@@ -157,6 +157,115 @@ test("focus loss closes documentation against its actual file", () => {
     assert.equal(transition.effects[1].filePath, undefined);
 });
 
+test("a panel gap links document segments without timing the gap", () => {
+    const createEpisodeId = episodeFactory();
+    const notes = observe(
+        createCaptureActivityState(),
+        { nowMs: 10, kind: "doc", filePath: "notes.md" },
+        createEpisodeId,
+    );
+    const panel = observe(
+        notes.state,
+        { nowMs: 100, kind: "other" },
+        createEpisodeId,
+    );
+    assert.equal(panel.effects[0].durationMs, 90);
+    assert.equal(panel.state.docSegment, undefined);
+    const stillAway = observe(
+        panel.state,
+        { nowMs: 200, kind: "other" },
+        createEpisodeId,
+    );
+    assert.deepEqual(stillAway.effects, []);
+    const design = observe(
+        stillAway.state,
+        { nowMs: 600, kind: "doc", filePath: "design.md" },
+        createEpisodeId,
+    );
+    assert.deepEqual(
+        design.effects.map((effect) => effect.type),
+        ["file_focus_changed", "doc_session_started"],
+    );
+    assert.equal(design.effects[0].from, "other");
+    assert.equal(design.effects[1].episodeId, "episode-1");
+    assert.equal(design.effects[1].segmentIndex, 1);
+    const stopped = stopCaptureActivity(design.state, 650, "client_stopped");
+    assert.equal(stopped.effects[0].durationMs, 50);
+    assert.equal(stopped.effects[0].filePath, "design.md");
+});
+
+test("switching panes through a panel preserves direction and ends the episode", () => {
+    const createEpisodeId = episodeFactory();
+    const notes = observe(
+        createCaptureActivityState(),
+        { nowMs: 10, kind: "doc", filePath: "notes.md" },
+        createEpisodeId,
+    );
+    const panel = observe(
+        notes.state,
+        { nowMs: 20, kind: "other" },
+        createEpisodeId,
+    );
+    const code = observe(
+        panel.state,
+        { nowMs: 30, kind: "code", filePath: "main.rs" },
+        createEpisodeId,
+    );
+    assert.deepEqual(
+        code.effects.map((effect) => effect.type),
+        ["file_focus_changed", "switch_pane"],
+    );
+    assert.equal(code.effects[0].from, "other");
+    assert.deepEqual(code.effects[1], {
+        type: "switch_pane",
+        filePath: "main.rs",
+        from: "doc",
+        to: "code",
+    });
+    const away = observe(
+        code.state,
+        { nowMs: 40, kind: "other" },
+        createEpisodeId,
+    );
+    const back = observe(
+        away.state,
+        { nowMs: 50, kind: "doc", filePath: "notes.md" },
+        createEpisodeId,
+    );
+    assert.deepEqual(back.effects[1], {
+        type: "switch_pane",
+        filePath: "notes.md",
+        from: "code",
+        to: "doc",
+    });
+    assert.equal(back.effects[2].episodeId, "episode-2");
+    assert.equal(back.effects[2].segmentIndex, 0);
+});
+
+test("stopping during a panel gap clears the link without closing twice", () => {
+    const createEpisodeId = episodeFactory();
+    const notes = observe(
+        createCaptureActivityState(),
+        { nowMs: 10, kind: "doc", filePath: "notes.md" },
+        createEpisodeId,
+    );
+    const panel = observe(
+        notes.state,
+        { nowMs: 20, kind: "other" },
+        createEpisodeId,
+    );
+    const stopped = stopCaptureActivity(panel.state, 30, "client_stopped");
+    assert.deepEqual(stopped.effects, []);
+    assert.deepEqual(stopped.state, createCaptureActivityState());
+    const resumed = observe(
+        stopped.state,
+        { nowMs: 40, kind: "doc", filePath: "notes.md" },
+        createEpisodeId,
+    );
+    assert.equal(resumed.effects[1].episodeId, "episode-2");
+    assert.equal(resumed.effects[1].segmentIndex, 0);
+});
+
 test("stopping capture closes the stored documentation file", () => {
     const createEpisodeId = episodeFactory();
     const transition = observe(
